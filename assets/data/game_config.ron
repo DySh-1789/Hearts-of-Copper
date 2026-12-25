@@ -1,0 +1,10 @@
+(
+    scenario_id: "1936_road_to_war",
+    start_year: 1936,
+    start_month: 1,
+    start_day: 1,
+    end_year: 1948,
+    end_month: 12,
+    end_day: 31,
+    major_tags: ["GER", "SOV", "ENG", "FRA", "ITA", "USA", "JAP"],
+)

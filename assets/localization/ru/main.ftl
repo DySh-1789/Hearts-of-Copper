@@ -1,0 +1,13 @@
+game-title = Hearts of Copper
+hud-scenario = Сценарий: { $name }
+hud-date = { $year }-{ $month }-{ $day } { $hour }:00
+hud-paused = ПАУЗА
+hud-running = ИДЁТ
+hud-speed = Скорость { $speed }
+hud-toggle-pause = Пауза / Продолжить
+hud-toggle-lang = Язык: RU
+hud-toggle-inspector = Инспектор (F12)
+status-config-loaded = Конфиг загружен: великих держав — { $count }
+status-config-loading = Загрузка конфига игры...
+welcome-heading = Hearts of Copper — Этап 1
+welcome-body = Каркас workspace на Bevy 0.20 готов: детерминированная симуляция, RON-данные, локализация Fluent и CI. Следующий этап: генератор карты и 2D-рендер провинций через шейдер.

@@ -1,0 +1,22 @@
+[package]
+name = "hoc_sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bevy_ecs.workspace = true
+fixed.workspace = true
+hoc_data.workspace = true
+pathfinding.workspace = true
+postcard.workspace = true
+rand.workspace = true
+rand_pcg.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+insta.workspace = true

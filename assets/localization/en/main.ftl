@@ -1,0 +1,13 @@
+game-title = Hearts of Copper
+hud-scenario = Scenario: { $name }
+hud-date = { $year }-{ $month }-{ $day } { $hour }:00
+hud-paused = PAUSED
+hud-running = RUNNING
+hud-speed = Speed { $speed }
+hud-toggle-pause = Pause / Resume
+hud-toggle-lang = Language: EN
+hud-toggle-inspector = Inspector (F12)
+status-config-loaded = Config loaded: { $count } major powers
+status-config-loading = Loading game config...
+welcome-heading = Hearts of Copper — Milestone 1
+welcome-body = Workspace initialized on Bevy 0.20. Deterministic simulation, RON data, Fluent localization, and CI pipeline are ready. Next milestone: map generator and shader-based 2D province map.

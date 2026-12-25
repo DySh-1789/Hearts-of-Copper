@@ -1,0 +1,82 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/hoc_data",
+    "crates/hoc_sim",
+    "crates/hoc_client",
+    "crates/hoc_tools",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/DySh-1789/Hearts-of-Copper"
+
+[workspace.dependencies]
+# Internal crates
+hoc_data = { path = "crates/hoc_data" }
+hoc_sim = { path = "crates/hoc_sim" }
+
+# Engine & UI (client only)
+bevy = { version = "0.20.1", default-features = false, features = [
+    "2d",
+    "png",
+    "file_watcher",
+] }
+bevy_egui = { version = "0.43.2", default-features = false, features = [
+    "manage_clipboard",
+    "default_fonts",
+    "render",
+    "picking",
+] }
+bevy-inspector-egui = { version = "0.38.0", default-features = false, features = [
+    "documentation",
+    "2d",
+    "bevy_gizmos",
+    "egui_clipboard",
+] }
+bevy_common_assets = { version = "0.18.0", features = ["ron"] }
+
+# Simulation core (headless, deterministic)
+bevy_ecs = { version = "0.20.1", default-features = false, features = [
+    "std",
+    "bevy_reflect",
+] }
+fixed = { version = "1.31.0", features = ["serde"] }
+rand = "0.10.5"
+rand_pcg = { version = "0.10.3", features = ["serde"] }
+pathfinding = "4.18.0"
+
+# Data, localization, serialization, saves
+serde = { version = "1.0.230", features = ["derive"] }
+ron = "0.12.3"
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+zstd = "0.14.6"
+fluent-bundle = "0.16.0"
+unic-langid = "0.9.6"
+
+# Map generator tools
+shapefile = "0.9.0"
+geo = "0.34.0"
+image = "0.25.10"
+imageproc = "0.27.0"
+voronoice = "0.2.0"
+
+# Diagnostics, errors, testing
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+thiserror = "2.0.24"
+anyhow = "1.0.105"
+insta = { version = "1.49.0", features = ["ron"] }
+
+# Fast iteration for Bevy in dev mode
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
