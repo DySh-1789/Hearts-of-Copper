@@ -3,6 +3,7 @@
 pub mod ai;
 pub mod clock;
 pub mod command;
+pub mod decisions;
 pub mod diplomacy;
 pub mod economy;
 pub mod events;
@@ -10,12 +11,14 @@ pub mod graph;
 pub mod math;
 pub mod military;
 pub mod save;
+pub mod stats;
 pub mod tech;
 pub mod templates;
 
 use bevy_ecs::prelude::*;
 use hoc_data::ai::AiConfig;
 use hoc_data::config::GameConfig;
+use hoc_data::decisions::DecisionsConfig;
 use hoc_data::diplomacy::DiplomacyConfig;
 use hoc_data::economy::EconomyConfig;
 use hoc_data::events::EventsConfig;
@@ -32,6 +35,7 @@ pub use command::{
     ArmyState, CommandState, DivisionCommandBonus, GeneralState, MAX_ARMY_DIVISIONS,
     MAX_PLANNING_BONUS, PlanAggression, compute_frontline_provinces,
 };
+pub use decisions::DecisionsState;
 pub use diplomacy::{DiplomacyState, FactionState};
 pub use economy::{
     CountryEcon, EconError, EconomyState, PopState, PopStratum, ProductionOrder, ProvinceEcon,
@@ -46,6 +50,7 @@ pub use save::{
     delete_save_file, encode_save, list_save_files, load_from_file, sanitize_slot_name,
     save_path_for_slot, save_to_file,
 };
+pub use stats::{CAMPAIGN_END_YEAR, CampaignStats};
 pub use tech::{ActiveResearch, CountryTech, TechModifiers, TechState};
 pub use templates::{ComputedTemplateStats, DivisionTemplate, TemplateState};
 
@@ -89,6 +94,8 @@ impl SimWorld {
         world.insert_resource(AiState::default());
         world.insert_resource(CommandState::default());
         world.insert_resource(TemplateState::default());
+        world.insert_resource(DecisionsState::default());
+        world.insert_resource(CampaignStats::default());
         world.insert_resource(SimPlayerTag::default());
 
         let mut schedule = Schedule::default();
@@ -156,6 +163,12 @@ impl SimWorld {
     pub fn initialize_templates(&mut self, map: &WorldMapData, templates_cfg: &TemplatesConfig) {
         self.world
             .insert_resource(TemplateState::initialize_from_map(map, templates_cfg));
+    }
+
+    /// Initializes Stage 10 data-driven national decisions.
+    pub fn initialize_decisions(&mut self, decisions_cfg: &DecisionsConfig) {
+        self.world
+            .insert_resource(DecisionsState::initialize(decisions_cfg));
     }
 
     /// Advances the simulation by exactly one hour tick.
@@ -254,6 +267,22 @@ impl SimWorld {
         self.world.resource_mut::<TemplateState>()
     }
 
+    pub fn decisions(&self) -> &DecisionsState {
+        self.world.resource::<DecisionsState>()
+    }
+
+    pub fn decisions_mut(&mut self) -> Mut<'_, DecisionsState> {
+        self.world.resource_mut::<DecisionsState>()
+    }
+
+    pub fn stats(&self) -> &CampaignStats {
+        self.world.resource::<CampaignStats>()
+    }
+
+    pub fn stats_mut(&mut self) -> Mut<'_, CampaignStats> {
+        self.world.resource_mut::<CampaignStats>()
+    }
+
     /// Executes an event option for `event_id` with full mutable access to world resources.
     pub fn choose_event_option(&mut self, event_id: &str, option_idx: usize) -> bool {
         let date = self.clock().date;
@@ -263,8 +292,9 @@ impl SimWorld {
         let mut military = self.world.remove_resource::<MilitaryState>().unwrap();
         let mut economy = self.world.remove_resource::<EconomyState>().unwrap();
         let mut tech = self.world.remove_resource::<TechState>().unwrap();
+        let mut templates = self.world.remove_resource::<TemplateState>().unwrap();
 
-        let ok = events.choose_option(
+        let ok = events.choose_option_with_templates(
             event_id,
             option_idx,
             date,
@@ -272,6 +302,7 @@ impl SimWorld {
             &mut military,
             &mut economy,
             &mut tech,
+            Some(&mut templates),
             &graph,
         );
 
@@ -280,6 +311,44 @@ impl SimWorld {
         self.world.insert_resource(military);
         self.world.insert_resource(economy);
         self.world.insert_resource(tech);
+        self.world.insert_resource(templates);
+        ok
+    }
+
+    /// Enacts a national decision for `tag` with full mutable access to world resources.
+    pub fn enact_decision(&mut self, tag: &str, decision_id: &str) -> bool {
+        let date = self.clock().date;
+        let current_day = self.economy().days_simulated;
+        let graph = self.province_graph().clone();
+        let mut decisions = self.world.remove_resource::<DecisionsState>().unwrap();
+        let mut events = self.world.remove_resource::<EventsState>().unwrap();
+        let mut diplomacy = self.world.remove_resource::<DiplomacyState>().unwrap();
+        let mut military = self.world.remove_resource::<MilitaryState>().unwrap();
+        let mut economy = self.world.remove_resource::<EconomyState>().unwrap();
+        let mut tech = self.world.remove_resource::<TechState>().unwrap();
+        let mut templates = self.world.remove_resource::<TemplateState>().unwrap();
+
+        let ok = decisions.enact(
+            tag,
+            decision_id,
+            date,
+            current_day,
+            &mut events,
+            &mut diplomacy,
+            &mut military,
+            &mut economy,
+            &mut tech,
+            &mut templates,
+            &graph,
+        );
+
+        self.world.insert_resource(decisions);
+        self.world.insert_resource(events);
+        self.world.insert_resource(diplomacy);
+        self.world.insert_resource(military);
+        self.world.insert_resource(economy);
+        self.world.insert_resource(tech);
+        self.world.insert_resource(templates);
         ok
     }
 
@@ -385,6 +454,8 @@ impl SimWorld {
             ai: self.world.resource::<AiState>().clone(),
             command: self.world.resource::<CommandState>().clone(),
             templates: self.world.resource::<TemplateState>().clone(),
+            decisions: self.world.resource::<DecisionsState>().clone(),
+            stats: self.world.resource::<CampaignStats>().clone(),
         }
     }
 
@@ -399,10 +470,12 @@ impl SimWorld {
         self.world.insert_resource(save.ai);
         self.world.insert_resource(save.command);
         self.world.insert_resource(save.templates);
+        self.world.insert_resource(save.decisions);
+        self.world.insert_resource(save.stats);
     }
 }
 
-/// Fixed-order daily ECS system advancing tech, capitulations, events, frontlines, and AI.
+/// Fixed-order daily ECS system advancing tech, capitulations, events, frontlines, victory, and AI.
 #[allow(clippy::too_many_arguments)]
 fn stage5_daily_system(
     clock: Res<SimClock>,
@@ -416,20 +489,23 @@ fn stage5_daily_system(
     mut ai: ResMut<AiState>,
     mut command: ResMut<CommandState>,
     mut templates: ResMut<TemplateState>,
+    mut stats: ResMut<CampaignStats>,
 ) {
     if clock.date.hour != 0 {
         return;
     }
     let day_index = economy.days_simulated;
+    stats.update_peak_ic(&economy);
     tech.step_day(&economy);
     diplomacy.check_capitulations(&mut military, &mut economy, &graph);
-    events.evaluate_daily(
+    events.evaluate_daily_with_templates(
         clock.date,
         &player_tag.0,
         &mut diplomacy,
         &mut military,
         &mut economy,
         &mut tech,
+        Some(&mut templates),
         &graph,
     );
     let tech_mods = tech.all_modifiers();
@@ -444,6 +520,7 @@ fn stage5_daily_system(
         Some(&mut templates),
         &graph,
     );
+    stats.check_victory(clock.date, &diplomacy, &military, &events);
 }
 
 #[cfg(test)]
@@ -739,12 +816,18 @@ mod tests {
             .expect("valid templates_config.ron")
     }
 
+    fn load_decisions_config() -> DecisionsConfig {
+        DecisionsConfig::from_ron_str(include_str!("../../../assets/data/decisions_config.ron"))
+            .expect("valid decisions_config.ron")
+    }
+
     #[test]
     fn full_world_save_load_preserves_determinism() {
         let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
         let aicfg = load_ai_config();
         let gencfg = load_generals_config();
         let tmplcfg = load_templates_config();
+        let deccfg = load_decisions_config();
 
         let mut sim_orig = SimWorld::new(&gcfg, 7777);
         sim_orig.initialize_world(&map, &ecfg, &mcfg);
@@ -752,11 +835,12 @@ mod tests {
         sim_orig.initialize_ai(&aicfg);
         sim_orig.initialize_command(&map, &gencfg);
         sim_orig.initialize_templates(&map, &tmplcfg);
+        sim_orig.initialize_decisions(&deccfg);
         sim_orig.set_player_tag("USA");
         assert!(sim_orig.declare_war_with_allies("GER", "POL"));
         sim_orig.step_hours(24 * 10);
 
-        // Save mid-war with AI, economy, research, events, supply, command, and templates active.
+        // Save mid-war with AI, economy, research, events, supply, command, templates, decisions, and stats active.
         let bytes = encode_save(&sim_orig.to_save()).expect("encode full world save");
         let loaded_save = decode_save(&bytes).expect("decode full world save");
 
@@ -766,6 +850,7 @@ mod tests {
         sim_loaded.initialize_ai(&aicfg);
         sim_loaded.initialize_command(&map, &gencfg);
         sim_loaded.initialize_templates(&map, &tmplcfg);
+        sim_loaded.initialize_decisions(&deccfg);
         sim_loaded.set_player_tag("USA");
         sim_loaded.load_save(loaded_save);
 
@@ -792,6 +877,8 @@ mod tests {
         assert_eq!(sim_orig.ai().decisions_made, sim_loaded.ai().decisions_made);
         assert_eq!(sim_orig.command(), sim_loaded.command());
         assert_eq!(sim_orig.templates(), sim_loaded.templates());
+        assert_eq!(sim_orig.decisions(), sim_loaded.decisions());
+        assert_eq!(sim_orig.stats(), sim_loaded.stats());
     }
 
     #[test]
@@ -1041,5 +1128,64 @@ mod tests {
             final_pol < initial_pol,
             "active offensive plan should capture enemy provinces (before={initial_pol}, after={final_pol})"
         );
+    }
+
+    #[test]
+    fn decisions_execute_with_cooldown_and_army_xp() {
+        let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
+        let tmplcfg = load_templates_config();
+        let deccfg = load_decisions_config();
+
+        let mut sim = SimWorld::new(&gcfg, 1940);
+        sim.initialize_world(&map, &ecfg, &mcfg);
+        sim.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+        sim.initialize_templates(&map, &tmplcfg);
+        sim.initialize_decisions(&deccfg);
+
+        let xp_before = sim.templates().xp_for("GER");
+        sim.economy_mut()
+            .countries
+            .get_mut("GER")
+            .unwrap()
+            .stockpile
+            .supplies = SimFixed::from_num(500);
+        assert!(sim.enact_decision("GER", "army_exercises"));
+        assert_eq!(sim.templates().xp_for("GER"), xp_before + 15);
+        // Immediate repeat must be blocked by 60-day cooldown.
+        assert!(!sim.enact_decision("GER", "army_exercises"));
+        // Country-restricted decision must reject unauthorized tags.
+        assert!(!sim.enact_decision("GER", "evacuate_industry"));
+
+        sim.step_hours(24 * 61);
+        sim.economy_mut()
+            .countries
+            .get_mut("GER")
+            .unwrap()
+            .stockpile
+            .supplies = SimFixed::from_num(500);
+        assert!(sim.enact_decision("GER", "army_exercises"));
+        assert_eq!(sim.templates().xp_for("GER"), xp_before + 30);
+    }
+
+    #[test]
+    fn campaign_stats_and_victory_detection() {
+        let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
+        let mut sim = SimWorld::new(&gcfg, 1945);
+        sim.initialize_world(&map, &ecfg, &mcfg);
+        sim.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+        sim.diplomacy_mut().world_tension = 80;
+        sim.diplomacy_mut().capitulated.insert("GER".to_string());
+        // Mark all Axis members capitulated so Allies/Comintern victory triggers cleanly.
+        let axis_members = sim.diplomacy().faction_members("axis");
+        for m in axis_members {
+            sim.diplomacy_mut().capitulated.insert(m);
+        }
+        sim.step_hours(24);
+        assert!(sim.stats().winner_faction.is_some());
+        assert_eq!(
+            sim.stats().endgame_reason.as_deref(),
+            Some("faction_victory")
+        );
+        assert!(sim.stats().peak_ic.get("USA").copied().unwrap_or(0) > 0);
     }
 }

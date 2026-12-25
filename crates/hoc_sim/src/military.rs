@@ -740,6 +740,7 @@ impl MilitaryState {
             cmd_bonuses,
             None,
             active_battle_divs,
+            None,
         );
     }
 
@@ -755,6 +756,7 @@ impl MilitaryState {
         cmd_bonuses: &BTreeMap<u64, crate::command::DivisionCommandBonus>,
         templates: Option<&crate::templates::TemplateState>,
         active_battle_divs: &mut BTreeSet<u64>,
+        mut stats: Option<&mut crate::stats::CampaignStats>,
     ) {
         let Some(cfg) = self.config.clone() else {
             return;
@@ -906,6 +908,9 @@ impl MilitaryState {
                             true
                         }
                         None => {
+                            if let Some(st) = stats.as_deref_mut() {
+                                st.record_battle_start(&div_snap.owner_tag, &defender_tag);
+                            }
                             self.battles.insert(
                                 next_pid,
                                 Battle {
@@ -1006,6 +1011,9 @@ impl MilitaryState {
 
                 if is_enemy_land {
                     self.capture_province(next_pid, &div_snap.owner_tag);
+                    if let Some(st) = stats.as_deref_mut() {
+                        st.record_province_captured(&div_snap.owner_tag);
+                    }
                     need_supply_recompute = true;
                     if self
                         .province_nav
@@ -1039,6 +1047,7 @@ impl MilitaryState {
                 templates,
                 fort_level,
                 active_battle_divs,
+                stats.as_deref_mut(),
             );
             if captured {
                 need_supply_recompute = true;
@@ -1084,11 +1093,11 @@ impl MilitaryState {
         templates: Option<&crate::templates::TemplateState>,
         fort_level: u8,
         active_battle_divs: &mut BTreeSet<u64>,
+        mut stats: Option<&mut crate::stats::CampaignStats>,
     ) -> (bool, bool) {
         let Some(mut battle) = self.battles.remove(&pid) else {
             return (false, false);
         };
-
         battle
             .attacker_ids
             .retain(|id| self.divisions.contains_key(id));
@@ -1105,7 +1114,7 @@ impl MilitaryState {
             return (false, false);
         }
         if battle.defender_ids.is_empty() {
-            return self.complete_attacker_victory(battle);
+            return self.complete_attacker_victory(battle, stats);
         }
 
         let nav = self
@@ -1269,7 +1278,16 @@ impl MilitaryState {
         battle.hours_elapsed = battle.hours_elapsed.saturating_add(1);
 
         for id in destroyed {
-            self.divisions.remove(&id);
+            if let Some(d) = self.divisions.remove(&id)
+                && let Some(st) = stats.as_deref_mut()
+            {
+                let killer = if battle.attacker_ids.contains(&id) {
+                    Some(battle.defender_tag.as_str())
+                } else {
+                    Some(battle.attacker_tag.as_str())
+                };
+                st.record_division_lost(&d.owner_tag, killer);
+            }
             battle.attacker_ids.retain(|&x| x != id);
             battle.defender_ids.retain(|&x| x != id);
         }
@@ -1318,12 +1336,16 @@ impl MilitaryState {
                 }
             } else {
                 // Encircled: no safe friendly adjacent land province, division surrenders/destroyed.
-                self.divisions.remove(&id);
+                if let Some(d) = self.divisions.remove(&id)
+                    && let Some(st) = stats.as_deref_mut()
+                {
+                    st.record_division_lost(&d.owner_tag, Some(battle.attacker_tag.as_str()));
+                }
             }
         }
 
         if battle.defender_ids.is_empty() && !battle.attacker_ids.is_empty() {
-            return self.complete_attacker_victory(battle);
+            return self.complete_attacker_victory(battle, stats);
         }
         if battle.attacker_ids.is_empty() {
             for id in battle.defender_ids {
@@ -1338,9 +1360,16 @@ impl MilitaryState {
         (false, false)
     }
 
-    fn complete_attacker_victory(&mut self, battle: Battle) -> (bool, bool) {
+    fn complete_attacker_victory(
+        &mut self,
+        battle: Battle,
+        stats: Option<&mut crate::stats::CampaignStats>,
+    ) -> (bool, bool) {
         let pid = battle.province_id;
         self.capture_province(pid, &battle.attacker_tag);
+        if let Some(st) = stats {
+            st.record_province_captured(&battle.attacker_tag);
+        }
         let coastal = self.province_nav.get(&pid).is_some_and(|n| n.is_coastal);
 
         for id in battle.attacker_ids {
@@ -1370,6 +1399,7 @@ pub fn hourly_military_system(
     tech: Res<crate::tech::TechState>,
     mut command: ResMut<crate::command::CommandState>,
     mut templates: ResMut<crate::templates::TemplateState>,
+    mut stats: ResMut<crate::stats::CampaignStats>,
     mut economy: ResMut<EconomyState>,
     mut military: ResMut<MilitaryState>,
     mut rng: ResMut<SimRng>,
@@ -1387,6 +1417,7 @@ pub fn hourly_military_system(
         &cmd_bonuses,
         Some(&templates),
         &mut active_battle_divs,
+        Some(&mut stats),
     );
     command.award_battle_xp(&active_battle_divs, 2);
     if !active_battle_divs.is_empty() {

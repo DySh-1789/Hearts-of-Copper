@@ -1,5 +1,6 @@
 pub mod ai;
 pub mod config;
+pub mod decisions;
 pub mod diplomacy;
 pub mod economy;
 pub mod events;

@@ -8,6 +8,7 @@ use hoc_sim::{
     Division, GameSpeed, MAX_ARMY_DIVISIONS, MAX_PLANNING_BONUS, PopStratum, ResourceKind,
 };
 
+use crate::audio::{AudioState, SfxQueue, UiSfx};
 use crate::loc::LocResource;
 use crate::map::{MapMode, MapState};
 use crate::theme::{self, palette};
@@ -43,6 +44,8 @@ pub fn draw_hud_system(
     mut inspector: ResMut<InspectorOpen>,
     mut ui_state: ResMut<UiState>,
     mut map_state: Option<ResMut<MapState>>,
+    mut audio: Option<ResMut<AudioState>>,
+    mut sfx: ResMut<SfxQueue>,
     mut camera_q: Query<(&Camera, &GlobalTransform, &Projection, &mut Transform), With<Camera2d>>,
     mut theme_applied: Local<bool>,
 ) -> Result {
@@ -254,6 +257,15 @@ pub fn draw_hud_system(
                         ui.toggle_value(&mut ui_state.show_trade, loc.0.t("hud-panel-trade"));
                         ui.toggle_value(&mut ui_state.show_army, loc.0.t("hud-panel-army"));
                         ui.toggle_value(&mut ui_state.show_designer, loc.0.t("hud-panel-designer"));
+                        if ui
+                            .toggle_value(
+                                &mut ui_state.show_decisions,
+                                loc.0.t("hud-panel-decisions"),
+                            )
+                            .clicked()
+                        {
+                            sfx.play(UiSfx::CopperClick);
+                        }
                         ui.toggle_value(&mut ui_state.show_dip, loc.0.t("hud-panel-diplomacy"));
                         ui.toggle_value(&mut ui_state.show_tech, loc.0.t("hud-panel-tech"));
                         let ev_pending = sim.0.events().pending_player_events.len();
@@ -264,11 +276,30 @@ pub fn draw_hud_system(
                         };
                         ui.toggle_value(&mut ui_state.show_events, ev_label);
                         if ui
+                            .toggle_value(&mut ui_state.show_summary, loc.0.t("hud-panel-summary"))
+                            .clicked()
+                        {
+                            sfx.play(UiSfx::CopperClick);
+                        }
+                        if ui
                             .toggle_value(&mut ui_state.show_saves, loc.0.t("hud-panel-saves"))
                             .clicked()
                             && ui_state.show_saves
                         {
                             ui_state.save_list_dirty = true;
+                        }
+                        if let Some(a) = audio.as_deref_mut() {
+                            let sfx_label = if a.muted {
+                                loc.0.t("hud-audio-muted")
+                            } else {
+                                loc.0.t("hud-audio-on")
+                            };
+                            if ui.selectable_label(!a.muted, sfx_label).clicked() {
+                                a.muted = !a.muted;
+                                if !a.muted {
+                                    sfx.play(UiSfx::CopperClick);
+                                }
+                            }
                         }
                         ui.separator();
                         let ai_on = sim.0.ai().enabled;
@@ -417,8 +448,11 @@ pub fn draw_hud_system(
     if ui_state.show_designer {
         draw_template_designer_window(ctx, &mut sim, &loc, &mut ui_state);
     }
+    if ui_state.show_decisions {
+        draw_decisions_window(ctx, &mut sim, &loc, &mut ui_state, &mut sfx);
+    }
 
-    // Stage 5-8 windows: Diplomacy, Tech Tree, Events Log, Saves, General Picker, and Popups.
+    // Stage 5-10 windows: Diplomacy, Tech Tree, Events Log, Saves, Summary/Victory, General Picker, and Popups.
     if ui_state.show_dip {
         draw_diplomacy_window(ctx, &mut sim, &loc, &mut ui_state, state);
     }
@@ -430,6 +464,11 @@ pub fn draw_hud_system(
     }
     if ui_state.show_saves {
         let _ = draw_saves_window(ctx, &mut sim, &loc, &mut ui_state, Some(state));
+    }
+    let auto_endgame =
+        sim.0.stats().winner_faction.is_some() && !sim.0.stats().endgame_acknowledged;
+    if ui_state.show_summary || auto_endgame {
+        draw_summary_window(ctx, &mut sim, &loc, &mut ui_state, &mut screen, &mut sfx);
     }
     if let Some(army_id) = ui_state.general_picker_army {
         draw_general_picker(ctx, &mut sim, &loc, &mut ui_state, army_id);
@@ -2913,5 +2952,247 @@ fn draw_template_designer_window(
             Ok(id) => ui_state.designer_template_id = id,
             Err(e) => ui_state.last_status = Some(e.to_string()),
         }
+    }
+}
+
+fn draw_decisions_window(
+    ctx: &egui::Context,
+    sim: &mut SimResource,
+    loc: &LocResource,
+    ui_state: &mut UiState,
+    sfx: &mut SfxQueue,
+) {
+    let ptag = ui_state.player_tag.clone();
+    let date = sim.0.clock().date;
+    let day = sim.0.economy().days_simulated;
+    let visible = sim.0.decisions().visible_for(&ptag);
+    let mut enact_id: Option<String> = None;
+
+    egui::Window::new(loc.0.t("dec-title"))
+        .default_width(390.0)
+        .default_height(420.0)
+        .frame(theme::copper_panel_frame())
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for dec in &visible {
+                    let key = (ptag.clone(), dec.id.clone());
+                    let taken = !dec.repeatable && sim.0.decisions().taken_once.contains(&key);
+                    let cd = sim.0.decisions().cooldown_remaining(&ptag, &dec.id, day);
+                    let ready = sim.0.decisions().can_enact(
+                        &ptag,
+                        &dec.id,
+                        date,
+                        day,
+                        sim.0.events(),
+                        sim.0.diplomacy(),
+                        sim.0.military(),
+                        sim.0.economy(),
+                        sim.0.tech(),
+                    );
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(palette::COPPER_GLOW, loc.0.t(&dec.name_key));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if taken {
+                                        ui.colored_label(palette::MUTED_TEXT, loc.0.t("dec-taken"));
+                                    } else if cd > 0 {
+                                        ui.colored_label(
+                                            palette::STR_AMBER,
+                                            format!("{}: {cd}d", loc.0.t("dec-cooldown")),
+                                        );
+                                    } else if ui
+                                        .add_enabled(ready, egui::Button::new(loc.0.t("dec-enact")))
+                                        .clicked()
+                                    {
+                                        enact_id = Some(dec.id.clone());
+                                    }
+                                },
+                            );
+                        });
+                        ui.small(
+                            egui::RichText::new(loc.0.t(&dec.desc_key)).color(palette::CREAM_TEXT),
+                        );
+                        if dec.cost_supplies > 0 || dec.cost_oil > 0 {
+                            let mut parts = Vec::new();
+                            if dec.cost_supplies > 0 {
+                                parts.push(format!(
+                                    "{}: {}",
+                                    loc.0.t("dec-cost-sup"),
+                                    dec.cost_supplies
+                                ));
+                            }
+                            if dec.cost_oil > 0 {
+                                parts.push(format!(
+                                    "{}: {}",
+                                    loc.0.t("dec-cost-oil"),
+                                    dec.cost_oil
+                                ));
+                            }
+                            ui.small(
+                                egui::RichText::new(parts.join("  |  ")).color(palette::MUTED_TEXT),
+                            );
+                        }
+                    });
+                }
+            });
+        });
+
+    if let Some(id) = enact_id
+        && sim.0.enact_decision(&ptag, &id)
+    {
+        sfx.play(UiSfx::CopperClick);
+        ui_state.last_status = Some(format!("{}: {id}", loc.0.t("dec-title")));
+    }
+}
+
+fn draw_summary_window(
+    ctx: &egui::Context,
+    sim: &mut SimResource,
+    loc: &LocResource,
+    ui_state: &mut UiState,
+    screen: &mut AppScreen,
+    sfx: &mut SfxQueue,
+) {
+    let stats = sim.0.stats().clone();
+    let mil = sim.0.military();
+    let dip = sim.0.diplomacy();
+
+    let mut close = false;
+    let mut to_menu = false;
+
+    egui::Window::new(loc.0.t("sum-title"))
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .default_width(500.0)
+        .collapsible(false)
+        .frame(theme::copper_panel_frame())
+        .show(ctx, |ui| {
+            if let Some(winner) = &stats.winner_faction {
+                let f_name = dip
+                    .factions
+                    .get(winner)
+                    .map(|f| loc.0.t(&f.name_key))
+                    .unwrap_or_else(|| winner.clone());
+                ui.colored_label(
+                    palette::GOLD_SELECT,
+                    egui::RichText::new(format!("{}: {f_name}", loc.0.t("sum-winner")))
+                        .strong()
+                        .size(16.0),
+                );
+                let reason_key = if stats.endgame_reason.as_deref() == Some("time_limit") {
+                    "sum-reason-timeout"
+                } else {
+                    "sum-reason-victory"
+                };
+                ui.label(loc.0.t(reason_key));
+            } else {
+                ui.colored_label(palette::COPPER_GLOW, loc.0.t("sum-ongoing"));
+            }
+
+            ui.separator();
+            ui.colored_label(palette::COPPER_BRIGHT, loc.0.t("sum-factions"));
+            for f in dip.factions.values() {
+                let vp = dip.faction_victory_points(&f.id, mil);
+                ui.label(format!(
+                    "{}: {vp} {}  ({})",
+                    loc.0.t(&f.name_key),
+                    loc.0.t("sum-vp"),
+                    f.members.len()
+                ));
+            }
+
+            ui.separator();
+            ui.colored_label(palette::COPPER_BRIGHT, loc.0.t("sum-nations"));
+            let mut tags: Vec<String> = stats
+                .peak_ic
+                .keys()
+                .chain(stats.battles_fought.keys())
+                .chain(stats.provinces_captured.keys())
+                .cloned()
+                .collect();
+            tags.sort();
+            tags.dedup();
+            tags.sort_by_key(|t| {
+                std::cmp::Reverse((
+                    stats.provinces_captured.get(t).copied().unwrap_or(0),
+                    stats.peak_ic.get(t).copied().unwrap_or(0),
+                    stats.battles_fought.get(t).copied().unwrap_or(0),
+                ))
+            });
+
+            egui::Grid::new("summary_nations_grid")
+                .striped(true)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    ui.strong("TAG");
+                    ui.strong(loc.0.t("sum-peak-ic"));
+                    ui.strong(loc.0.t("sum-battles"));
+                    ui.strong(loc.0.t("sum-captured"));
+                    ui.strong(loc.0.t("sum-losses"));
+                    ui.strong(loc.0.t("sum-destroyed"));
+                    ui.end_row();
+
+                    for t in tags.iter().take(10) {
+                        ui.label(t);
+                        ui.label(stats.peak_ic.get(t).copied().unwrap_or(0).to_string());
+                        ui.label(
+                            stats
+                                .battles_fought
+                                .get(t)
+                                .copied()
+                                .unwrap_or(0)
+                                .to_string(),
+                        );
+                        ui.label(
+                            stats
+                                .provinces_captured
+                                .get(t)
+                                .copied()
+                                .unwrap_or(0)
+                                .to_string(),
+                        );
+                        ui.label(
+                            stats
+                                .divisions_lost
+                                .get(t)
+                                .copied()
+                                .unwrap_or(0)
+                                .to_string(),
+                        );
+                        ui.label(
+                            stats
+                                .divisions_destroyed
+                                .get(t)
+                                .copied()
+                                .unwrap_or(0)
+                                .to_string(),
+                        );
+                        ui.end_row();
+                    }
+                });
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(loc.0.t("sum-continue")).clicked() {
+                    sfx.play(UiSfx::CopperClick);
+                    close = true;
+                }
+                if ui.button(loc.0.t("sum-menu")).clicked() {
+                    sfx.play(UiSfx::CopperClick);
+                    to_menu = true;
+                }
+            });
+        });
+
+    if close {
+        ui_state.show_summary = false;
+        sim.0.stats_mut().endgame_acknowledged = true;
+    }
+    if to_menu {
+        ui_state.show_summary = false;
+        sim.0.stats_mut().endgame_acknowledged = true;
+        sim.0.clock_mut().paused = true;
+        *screen = AppScreen::MainMenu;
     }
 }

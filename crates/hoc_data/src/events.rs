@@ -18,12 +18,13 @@ pub enum Trigger {
     HasIdeology { tag: String, ideology: Ideology },
     FlagSet(String),
     HasTech { tag: String, tech_id: String },
+    AtWarWithAny(String),
     Not(Box<Trigger>),
     All(Vec<Trigger>),
     Any(Vec<Trigger>),
 }
 
-/// Typed mutation AST applied when a player or historical AI chooses an event option.
+/// Typed mutation AST applied when a player or historical AI chooses an event option or decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Effect {
     SetFlag(String),
@@ -37,7 +38,12 @@ pub enum Effect {
     GrantMilitaryAccess { grantor: String, grantee: String },
     AddManpower { tag: String, amount_k: i32 },
     AddSupplies { tag: String, amount: i32 },
+    AddOil { tag: String, amount: i32 },
+    AddRares { tag: String, amount: i32 },
     AddSatisfaction { tag: String, delta_pct: i16 },
+    AddArmyXp { tag: String, amount: u32 },
+    FortifyCapital { tag: String, levels: u8 },
+    AddIcCapital { tag: String, amount: u16 },
     GrantTech { tag: String, tech_id: String },
     SpawnDivision { tag: String, unit_type: String },
 }

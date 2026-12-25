@@ -297,5 +297,226 @@
                 ),
             ],
         ),
+        (
+            id: "winter_war",
+            target_tag: "SOV",
+            title_key: "ev-winter-war-title",
+            desc_key: "ev-winter-war-desc",
+            fire_once: true,
+            trigger: All([
+                DateAtLeast(year: 1939, month: 11, day: 30),
+                CountryExists("SOV"),
+                CountryExists("FIN"),
+                Not(AtWar("SOV", "FIN")),
+            ]),
+            options: [
+                (
+                    label_key: "ev-winter-war-opt-a",
+                    effects: [
+                        AddWorldTension(8),
+                        DeclareWar(attacker: "SOV", defender: "FIN"),
+                        AddArmyXp(tag: "SOV", amount: 15),
+                        SetFlag("winter_war_started"),
+                    ],
+                ),
+                (
+                    label_key: "ev-winter-war-opt-b",
+                    effects: [
+                        AddSatisfaction(tag: "SOV", delta_pct: 2),
+                        SetFlag("winter_war_avoided"),
+                    ],
+                ),
+            ],
+        ),
+        (
+            id: "fall_of_france_vichy",
+            target_tag: "GER",
+            title_key: "ev-vichy-title",
+            desc_key: "ev-vichy-desc",
+            fire_once: true,
+            trigger: All([
+                DateAtLeast(year: 1940, month: 6, day: 22),
+                CountryExists("GER"),
+                AtWar("GER", "FRA"),
+            ]),
+            options: [
+                (
+                    label_key: "ev-vichy-opt-a",
+                    effects: [
+                        AddSupplies(tag: "GER", amount: 350),
+                        AddOil(tag: "GER", amount: 180),
+                        AddArmyXp(tag: "GER", amount: 20),
+                        AddSatisfaction(tag: "GER", delta_pct: 4),
+                        SetFlag("vichy_directive"),
+                    ],
+                ),
+                (
+                    label_key: "ev-vichy-opt-b",
+                    effects: [
+                        AddWorldTension(10),
+                        AddManpower(tag: "GER", amount_k: 90),
+                        AddRares(tag: "GER", amount: 150),
+                        SetFlag("total_occupation_west"),
+                    ],
+                ),
+            ],
+        ),
+        (
+            id: "battle_of_britain",
+            target_tag: "ENG",
+            title_key: "ev-bob-title",
+            desc_key: "ev-bob-desc",
+            fire_once: true,
+            trigger: All([
+                DateAtLeast(year: 1940, month: 8, day: 15),
+                CountryExists("ENG"),
+                AtWar("ENG", "GER"),
+            ]),
+            options: [
+                (
+                    label_key: "ev-bob-opt-a",
+                    effects: [
+                        FortifyCapital(tag: "ENG", levels: 1),
+                        AddArmyXp(tag: "ENG", amount: 20),
+                        AddSatisfaction(tag: "ENG", delta_pct: 5),
+                        AddManpower(tag: "ENG", amount_k: 80),
+                        SetFlag("their_finest_hour"),
+                    ],
+                ),
+                (
+                    label_key: "ev-bob-opt-b",
+                    effects: [
+                        AddSupplies(tag: "ENG", amount: 250),
+                        AddOil(tag: "ENG", amount: 150),
+                        SetFlag("bob_conserve_reserves"),
+                    ],
+                ),
+            ],
+        ),
+        (
+            id: "operation_torch",
+            target_tag: "USA",
+            title_key: "ev-torch-title",
+            desc_key: "ev-torch-desc",
+            fire_once: true,
+            trigger: All([
+                DateAtLeast(year: 1942, month: 11, day: 8),
+                CountryExists("USA"),
+                AtWar("USA", "GER"),
+            ]),
+            options: [
+                (
+                    label_key: "ev-torch-opt-a",
+                    effects: [
+                        AddArmyXp(tag: "USA", amount: 25),
+                        AddSupplies(tag: "USA", amount: 300),
+                        AddOil(tag: "USA", amount: 250),
+                        SetFlag("operation_torch_launched"),
+                    ],
+                ),
+                (
+                    label_key: "ev-torch-opt-b",
+                    effects: [
+                        AddManpower(tag: "USA", amount_k: 120),
+                        AddIcCapital(tag: "USA", amount: 2),
+                        SetFlag("pacific_first"),
+                    ],
+                ),
+            ],
+        ),
+        (
+            id: "stalingrad_turning_point",
+            target_tag: "SOV",
+            title_key: "ev-stalingrad-title",
+            desc_key: "ev-stalingrad-desc",
+            fire_once: true,
+            trigger: All([
+                DateAtLeast(year: 1943, month: 2, day: 2),
+                CountryExists("SOV"),
+                AtWar("SOV", "GER"),
+            ]),
+            options: [
+                (
+                    label_key: "ev-stalingrad-opt-a",
+                    effects: [
+                        AddArmyXp(tag: "SOV", amount: 30),
+                        AddManpower(tag: "SOV", amount_k: 300),
+                        AddSupplies(tag: "SOV", amount: 400),
+                        AddSatisfaction(tag: "SOV", delta_pct: 6),
+                        SetFlag("stalingrad_victory"),
+                    ],
+                ),
+                (
+                    label_key: "ev-stalingrad-opt-b",
+                    effects: [
+                        FortifyCapital(tag: "SOV", levels: 2),
+                        AddIcCapital(tag: "SOV", amount: 2),
+                        SetFlag("eastern_fortress_line"),
+                    ],
+                ),
+            ],
+        ),
+        (
+            id: "d_day_overlord",
+            target_tag: "USA",
+            title_key: "ev-overlord-title",
+            desc_key: "ev-overlord-desc",
+            fire_once: true,
+            trigger: All([
+                DateAtLeast(year: 1944, month: 6, day: 6),
+                CountryExists("USA"),
+                AtWar("USA", "GER"),
+            ]),
+            options: [
+                (
+                    label_key: "ev-overlord-opt-a",
+                    effects: [
+                        AddArmyXp(tag: "USA", amount: 35),
+                        AddSupplies(tag: "USA", amount: 450),
+                        SpawnDivision(tag: "USA", unit_type: "armor_div"),
+                        SetFlag("overlord_launched"),
+                    ],
+                ),
+                (
+                    label_key: "ev-overlord-opt-b",
+                    effects: [
+                        AddOil(tag: "USA", amount: 350),
+                        AddRares(tag: "USA", amount: 250),
+                        SetFlag("overlord_delayed"),
+                    ],
+                ),
+            ],
+        ),
+        (
+            id: "potsdam_conference",
+            target_tag: "USA",
+            title_key: "ev-potsdam-title",
+            desc_key: "ev-potsdam-desc",
+            fire_once: true,
+            trigger: All([
+                DateAtLeast(year: 1945, month: 7, day: 17),
+                CountryExists("USA"),
+                WorldTensionAtLeast(50),
+            ]),
+            options: [
+                (
+                    label_key: "ev-potsdam-opt-a",
+                    effects: [
+                        AddSatisfaction(tag: "USA", delta_pct: 6),
+                        AddArmyXp(tag: "USA", amount: 15),
+                        AddWorldTension(-10),
+                        SetFlag("potsdam_accords"),
+                    ],
+                ),
+                (
+                    label_key: "ev-potsdam-opt-b",
+                    effects: [
+                        AddWorldTension(8),
+                        AddSupplies(tag: "USA", amount: 300),
+                        SetFlag("potsdam_stalemate"),
+                    ],
+                ),
+            ],
+        ),
     ],
 )

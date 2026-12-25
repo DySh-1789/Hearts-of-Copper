@@ -1,3 +1,4 @@
+mod audio;
 mod loc;
 mod map;
 mod theme;
@@ -12,6 +13,7 @@ use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 use bevy_inspector_egui::quick::WorldInspectorPlugin;
 use hoc_data::ai::AiConfig;
 use hoc_data::config::GameConfig;
+use hoc_data::decisions::DecisionsConfig;
 use hoc_data::diplomacy::DiplomacyConfig;
 use hoc_data::economy::EconomyConfig;
 use hoc_data::events::EventsConfig;
@@ -95,6 +97,11 @@ pub struct GeneralsConfigAsset(pub GeneralsConfig);
 #[serde(transparent)]
 pub struct TemplatesConfigAsset(pub TemplatesConfig);
 
+/// Bevy asset wrapper for `assets/data/decisions_config.ron`.
+#[derive(Asset, TypePath, Debug, Clone, Deserialize)]
+#[serde(transparent)]
+pub struct DecisionsConfigAsset(pub DecisionsConfig);
+
 #[derive(Resource)]
 pub struct ConfigHandle(pub Handle<GameConfigAsset>);
 
@@ -109,6 +116,7 @@ pub struct GameConfigsFallback {
     pub ai: AiConfig,
     pub generals: GeneralsConfig,
     pub templates: TemplatesConfig,
+    pub decisions: DecisionsConfig,
 }
 
 #[derive(Resource)]
@@ -117,7 +125,7 @@ pub struct SimResource(pub SimWorld);
 #[derive(Resource, Default)]
 pub struct InspectorOpen(pub bool);
 
-/// Interactive UI panel toggles and draft form values across Stages 3-9.
+/// Interactive UI panel toggles and draft form values across Stages 3-10.
 #[derive(Resource)]
 pub struct UiState {
     pub player_tag: String,
@@ -127,10 +135,12 @@ pub struct UiState {
     pub show_trade: bool,
     pub show_army: bool,
     pub show_designer: bool,
+    pub show_decisions: bool,
     pub show_dip: bool,
     pub show_tech: bool,
     pub show_events: bool,
     pub show_saves: bool,
+    pub show_summary: bool,
     pub designer_template_id: String,
     pub designer_new_name: String,
     pub selected_divs: Vec<u64>,
@@ -165,10 +175,12 @@ impl Default for UiState {
             show_trade: false,
             show_army: false,
             show_designer: false,
+            show_decisions: false,
             show_dip: false,
             show_tech: false,
             show_events: false,
             show_saves: false,
+            show_summary: false,
             designer_template_id: "infantry_div".to_string(),
             designer_new_name: "Shock Div".to_string(),
             selected_divs: Vec::new(),
@@ -352,6 +364,9 @@ fn main() {
     let default_tmpl =
         TemplatesConfig::from_ron_str(include_str!("../../../assets/data/templates_config.ron"))
             .expect("default templates_config.ron must be valid");
+    let default_decisions =
+        DecisionsConfig::from_ron_str(include_str!("../../../assets/data/decisions_config.ron"))
+            .expect("default decisions_config.ron must be valid");
     let sim = SimWorld::new(&default_cfg, 1936);
 
     let mut app = App::new();
@@ -374,6 +389,7 @@ fn main() {
             RonAssetPlugin::<AiConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<GeneralsConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<TemplatesConfigAsset>::new(&["ron"]),
+            RonAssetPlugin::<DecisionsConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<WorldMapAsset>::new(&["ron"]),
             Material2dPlugin::<WorldMapMaterial>::default(),
             EguiPlugin::default(),
@@ -384,6 +400,7 @@ fn main() {
         .init_resource::<InspectorOpen>()
         .init_resource::<UiState>()
         .init_resource::<SimTickTimer>()
+        .init_resource::<audio::SfxQueue>()
         .insert_resource(GameConfigsFallback {
             econ: default_econ,
             mil: default_mil,
@@ -393,9 +410,17 @@ fn main() {
             ai: default_ai,
             generals: default_gen,
             templates: default_tmpl,
+            decisions: default_decisions,
         })
         .insert_resource(SimResource(sim))
-        .add_systems(Startup, (setup_system, map::load_map_assets))
+        .add_systems(
+            Startup,
+            (
+                setup_system,
+                map::load_map_assets,
+                audio::setup_audio_system,
+            ),
+        )
         .add_systems(
             Update,
             (
@@ -406,6 +431,7 @@ fn main() {
                 map::map_camera_system,
                 map::map_mode_hotkeys_system,
                 map::map_pick_and_sync_system,
+                audio::play_audio_events_system,
             ),
         )
         .add_systems(EguiPrimaryContextPass, ui::draw_hud_system);
@@ -558,8 +584,13 @@ fn utility_hotkeys_system(
             ui_state.order_mode = MapOrderMode::Normal;
         } else if ui_state.general_picker_army.is_some() {
             ui_state.general_picker_army = None;
+        } else if ui_state.show_summary {
+            ui_state.show_summary = false;
+            sim.0.stats_mut().endgame_acknowledged = true;
         } else if ui_state.show_saves {
             ui_state.show_saves = false;
+        } else if ui_state.show_decisions {
+            ui_state.show_decisions = false;
         } else if ui_state.show_events {
             ui_state.show_events = false;
         } else if ui_state.show_tech {
