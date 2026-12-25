@@ -78,9 +78,18 @@ pub struct MapUniforms {
     pub hovered_id: u32,
     pub selected_id: u32,
     pub camera_scale: f32,
-    pub _pad0: u32,
+    pub map_mode: u32,
     pub _pad1: u32,
     pub _pad2: u32,
+}
+
+/// Precomputed cartographic label anchor centered on a country's metropolitan homeland.
+#[derive(Debug, Clone)]
+pub struct CountryLabel {
+    pub name: String,
+    pub centroid: [u32; 2],
+    /// Approximate pixel radius of the homeland cluster for zoom-responsive label sizing.
+    pub span_px: f32,
 }
 
 /// Custom 2D shader material rendering the world map from integer ID and LUT textures.
@@ -113,6 +122,7 @@ pub struct MapState {
     pub width: u32,
     pub height: u32,
     pub id_grid: Vec<u16>,
+    pub country_labels: Vec<CountryLabel>,
     pub lut_handle: Handle<Image>,
     pub material_handle: Handle<WorldMapMaterial>,
     pub mode: MapMode,
@@ -350,7 +360,7 @@ pub fn initialize_map_when_ready(
         hovered_id: 0,
         selected_id: 0,
         camera_scale: 1.0,
-        _pad0: 0,
+        map_mode: 0,
         _pad1: 0,
         _pad2: 0,
     };
@@ -398,12 +408,14 @@ pub fn initialize_map_when_ready(
         "world map initialized"
     );
 
+    let country_labels = compute_country_labels(&data);
     let rev = sim.0.military().control_revision;
     commands.insert_resource(MapState {
         data,
         width: w,
         height: h,
         id_grid,
+        country_labels,
         lut_handle,
         material_handle,
         mode: MapMode::Political,
@@ -673,7 +685,153 @@ pub fn map_pick_and_sync_system(
         mat.uniforms.hovered_id = state.hovered.unwrap_or(0);
         mat.uniforms.selected_id = state.selected.unwrap_or(0);
         mat.uniforms.camera_scale = scale;
+        mat.uniforms.map_mode = state.mode as u32;
     }
+}
+
+/// Curated muted 1936 atlas palette matching the Nano Banana war-room map concept.
+fn vintage_country_rgb(tag: &str, raw: [u8; 3]) -> [u8; 3] {
+    match tag {
+        "GER" => [108, 110, 108],
+        "ENG" => [184, 128, 124],
+        "FRA" => [112, 138, 168],
+        "SOV" => [152, 86, 82],
+        "ITA" => [122, 146, 112],
+        "USA" => [106, 134, 168],
+        "JAP" => [198, 158, 142],
+        "POL" => [204, 182, 148],
+        "CHI" => [198, 174, 112],
+        "MAN" => [188, 142, 92],
+        "MEN" => [138, 160, 136],
+        "SIK" => [118, 146, 122],
+        "XSM" => [108, 136, 158],
+        "SHX" => [146, 124, 144],
+        "PRC" => [168, 76, 68],
+        "YUN" => [118, 144, 108],
+        "GXC" => [104, 156, 146],
+        "SPR" => [198, 174, 104],
+        "AUS" => [168, 164, 152],
+        "CZE" => [132, 142, 134],
+        "BEL" => [196, 170, 122],
+        "HOL" => [194, 142, 98],
+        "DEN" => [176, 132, 118],
+        "SWE" => [138, 154, 174],
+        "NOR" => [156, 146, 138],
+        "FIN" => [178, 186, 192],
+        "SWI" => [184, 118, 112],
+        "HUN" => [176, 142, 118],
+        "ROM" => [196, 176, 114],
+        "YUG" => [136, 148, 164],
+        "BUL" => [142, 156, 120],
+        "GRE" => [136, 160, 182],
+        "TUR" => [166, 168, 134],
+        "IRE" => [134, 158, 124],
+        _ => {
+            // Desaturate and gently warm arbitrary tags into vintage atlas tones.
+            let r = f32::from(raw[0]);
+            let g = f32::from(raw[1]);
+            let b = f32::from(raw[2]);
+            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            [
+                (lum * 0.30 + r * 0.64 + 12.0).clamp(0.0, 255.0) as u8,
+                (lum * 0.30 + g * 0.64 + 10.0).clamp(0.0, 255.0) as u8,
+                (lum * 0.30 + b * 0.64 + 6.0).clamp(0.0, 255.0) as u8,
+            ]
+        }
+    }
+}
+
+/// Computes label anchors inside each country's contiguous capital homeland cluster so
+/// colonial empires label Great Britain / France / Italy instead of mid-ocean centroids.
+fn compute_country_labels(data: &WorldMapData) -> Vec<CountryLabel> {
+    use std::collections::{HashSet, VecDeque};
+
+    let mut labels = Vec::with_capacity(data.countries.len());
+    for c in &data.countries {
+        let owned: Vec<usize> = data
+            .provinces
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.kind == ProvinceKind::Land && p.owner_tag.as_deref() == Some(&c.tag))
+            .map(|(i, _)| i)
+            .collect();
+        if owned.is_empty() {
+            continue;
+        }
+
+        // BFS from the country's capital province (or largest owned province) within the same country.
+        let seed_pid = c.capital_province.unwrap_or(data.provinces[owned[0]].id);
+        let mut cluster: Vec<usize> = Vec::new();
+        let mut visited: HashSet<u32> = HashSet::new();
+        let mut q: VecDeque<u32> = VecDeque::new();
+        if let Some(p) = data.provinces.get(seed_pid.saturating_sub(1) as usize)
+            && p.owner_tag.as_deref() == Some(&c.tag)
+        {
+            visited.insert(p.id);
+            q.push_back(p.id);
+        }
+        while let Some(pid) = q.pop_front() {
+            let idx = (pid - 1) as usize;
+            let Some(p) = data.provinces.get(idx) else {
+                continue;
+            };
+            cluster.push(idx);
+            for &nb in &p.neighbors {
+                if !visited.contains(&nb)
+                    && let Some(np) = data.provinces.get(nb.saturating_sub(1) as usize)
+                    && np.kind == ProvinceKind::Land
+                    && np.owner_tag.as_deref() == Some(&c.tag)
+                {
+                    visited.insert(nb);
+                    q.push_back(nb);
+                }
+            }
+        }
+        let active = if cluster.len() >= 2 { &cluster } else { &owned };
+
+        // Pick a homeland center weighted by pixel area and measure bounding span for font sizing.
+        let mut sum_x = 0.0f64;
+        let mut sum_y = 0.0f64;
+        let mut total_w = 0.0f64;
+        let mut min_x = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut min_y = f32::MAX;
+        let mut max_y = f32::MIN;
+        let ref_x = data.provinces[active[0]].centroid[0] as f64;
+        let mw = data.map_width as f64;
+
+        for &idx in active {
+            let p = &data.provinces[idx];
+            let mut px = p.centroid[0] as f64;
+            if px - ref_x > mw * 0.5 {
+                px -= mw;
+            } else if px - ref_x < -mw * 0.5 {
+                px += mw;
+            }
+            let py = p.centroid[1] as f64;
+            let wt = f64::from(p.pixel_count.max(1));
+            sum_x += px * wt;
+            sum_y += py * wt;
+            total_w += wt;
+            min_x = min_x.min(px as f32);
+            max_x = max_x.max(px as f32);
+            min_y = min_y.min(py as f32);
+            max_y = max_y.max(py as f32);
+        }
+        if total_w <= 0.0 {
+            continue;
+        }
+        let avg_x = (sum_x / total_w).rem_euclid(mw) as u32;
+        let avg_y = (sum_y / total_w).clamp(0.0, (data.map_height - 1) as f64) as u32;
+        let span_px = (max_x - min_x).min((max_y - min_y) * 2.2).max(16.0);
+
+        labels.push(CountryLabel {
+            name: c.name.to_uppercase(),
+            centroid: [avg_x, avg_y],
+            span_px,
+        });
+    }
+    labels
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -692,7 +850,7 @@ fn build_lut_bytes(
     let mut country_colors: HashMap<&str, [u8; 3]> = HashMap::with_capacity(data.countries.len());
     let mut country_indices: HashMap<&str, u8> = HashMap::with_capacity(data.countries.len());
     for (i, c) in data.countries.iter().enumerate() {
-        country_colors.insert(c.tag.as_str(), c.color);
+        country_colors.insert(c.tag.as_str(), vintage_country_rgb(&c.tag, c.color));
         country_indices.insert(c.tag.as_str(), (i + 1).min(255) as u8);
     }
 
@@ -716,66 +874,67 @@ fn build_lut_bytes(
         };
 
         let rgb = match prov.kind {
-            ProvinceKind::Sea => match mode {
-                MapMode::Terrain => [26, 62, 102],
-                MapMode::Resources => [30, 56, 86],
-                MapMode::Supply => [32, 68, 104],
-                MapMode::Diplomacy => [42, 66, 94],
-                MapMode::Political => [36, 74, 118],
-            },
+            ProvinceKind::Sea => [58, 76, 92],
             ProvinceKind::Land => match mode {
                 MapMode::Political => {
                     let base = controller_tag
                         .and_then(|t| country_colors.get(t).copied())
-                        .unwrap_or([138, 138, 138]);
+                        .unwrap_or([148, 144, 134]);
                     if occupied {
-                        // Subtle warm highlight so occupied territory stands out clearly.
+                        // Subtle warm parchment tint so occupied territory stands out cleanly.
                         [
-                            base[0].saturating_add(28),
-                            base[1].saturating_add(16),
+                            base[0].saturating_add(24),
+                            base[1].saturating_add(14),
                             base[2].saturating_sub(14),
                         ]
                     } else if prov.is_capital {
                         [
-                            base[0].saturating_add(36),
-                            base[1].saturating_add(32),
-                            base[2].saturating_add(24),
+                            base[0].saturating_add(22),
+                            base[1].saturating_add(19),
+                            base[2].saturating_add(14),
                         ]
                     } else {
                         base
                     }
                 }
-                MapMode::Terrain => prov.terrain.display_rgb(),
+                MapMode::Terrain => {
+                    let raw = prov.terrain.display_rgb();
+                    [
+                        ((u16::from(raw[0]) * 4 + 138) / 5) as u8,
+                        ((u16::from(raw[1]) * 4 + 136) / 5) as u8,
+                        ((u16::from(raw[2]) * 4 + 124) / 5) as u8,
+                    ]
+                }
                 MapMode::Resources => {
                     if let Some(pe) = econ.provinces.get(&prov.id) {
                         if pe.base_ic >= 2 {
-                            [224, 92, 56] // Major IC hub
+                            [198, 102, 72] // Major IC hub (copper-terracotta)
                         } else if pe.deposits.oil > SimFixed::ZERO {
-                            [214, 178, 42] // Oil
+                            [196, 166, 78] // Oil (ochre)
                         } else if pe.deposits.rares > SimFixed::ZERO {
-                            [72, 182, 128] // Rare materials
+                            [92, 158, 126] // Rare materials (jade)
                         } else if pe.deposits.metal > SimFixed::ZERO {
-                            [96, 138, 192] // Metal
+                            [106, 138, 174] // Metal (steel blue)
                         } else if pe.deposits.energy > SimFixed::ZERO {
-                            [184, 148, 86] // Energy/coal
+                            [166, 138, 96] // Energy/coal (bronze)
                         } else if pe.base_ic > 0 {
-                            [198, 118, 92] // Light IC
+                            [178, 118, 92] // Light IC
                         } else {
-                            [94, 100, 96]
+                            [106, 110, 106]
                         }
                     } else {
-                        [94, 100, 96]
+                        [106, 110, 106]
                     }
                 }
                 MapMode::Supply => {
                     if mil.supplied_provinces.contains(&prov.id) {
                         if prov.is_capital {
-                            [46, 204, 88]
+                            [82, 168, 112]
                         } else {
-                            [112, 186, 86]
+                            [114, 158, 104]
                         }
                     } else {
-                        [198, 72, 58]
+                        [178, 86, 76]
                     }
                 }
                 MapMode::Diplomacy => {
@@ -783,27 +942,27 @@ fn build_lut_bytes(
                         && let Some(ctrl) = controller_tag
                     {
                         if ctrl == sel {
-                            [76, 178, 96] // Selected country
+                            [96, 158, 112] // Selected country
                         } else if mil.are_at_war(sel, ctrl) {
-                            [198, 66, 62] // At war
+                            [176, 78, 72] // At war
                         } else if dip.is_ally(sel, ctrl) {
-                            [88, 152, 212] // Same faction / ally
+                            [98, 146, 188] // Same faction / ally
                         } else if dip.has_access(ctrl, sel) {
-                            [108, 188, 172] // Military access granted
+                            [112, 168, 158] // Military access granted
                         } else if let Some(fid) = dip.country_faction(ctrl)
                             && let Some(f) = dip.factions.get(fid)
                         {
-                            f.color
+                            vintage_country_rgb(ctrl, f.color)
                         } else {
-                            [126, 128, 132]
+                            [134, 134, 130]
                         }
                     } else if let Some(ctrl) = controller_tag
                         && let Some(fid) = dip.country_faction(ctrl)
                         && let Some(f) = dip.factions.get(fid)
                     {
-                        f.color
+                        vintage_country_rgb(ctrl, f.color)
                     } else {
-                        [126, 128, 132]
+                        [134, 134, 130]
                     }
                 }
             },

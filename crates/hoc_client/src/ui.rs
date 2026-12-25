@@ -8,6 +8,7 @@ use hoc_sim::{Division, GameSpeed, PopStratum, ResourceKind};
 
 use crate::loc::LocResource;
 use crate::map::{MapMode, MapState};
+use crate::theme::{self, palette};
 use crate::{InspectorOpen, SimResource, UiState};
 
 const PLAYABLE_TAGS: [&str; 16] = [
@@ -25,8 +26,8 @@ fn res_label(kind: ResourceKind, loc: &LocResource) -> String {
     }
 }
 
-/// Draws map-space unit counters and movement arrows, top HUD bar, management windows,
-/// map mode selector, and province info card via `bevy_egui`.
+/// Draws map-space country labels, unit counters, movement arrows, the copper war-room HUD bar,
+/// management windows, map mode pills, and province card via `bevy_egui`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_hud_system(
     mut contexts: EguiContexts,
@@ -35,9 +36,15 @@ pub fn draw_hud_system(
     mut inspector: ResMut<InspectorOpen>,
     mut ui_state: ResMut<UiState>,
     mut map_state: Option<ResMut<MapState>>,
-    mut camera_q: Query<(&Camera, &GlobalTransform, &mut Transform), With<Camera2d>>,
+    mut camera_q: Query<(&Camera, &GlobalTransform, &Projection, &mut Transform), With<Camera2d>>,
+    mut theme_applied: Local<bool>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
+    if !*theme_applied {
+        theme::apply_copper_theme(ctx);
+        *theme_applied = true;
+    }
+
     let mut viewport_ui = egui::Ui::new(
         ctx.clone(),
         "hoc_viewport".into(),
@@ -59,176 +66,217 @@ pub fn draw_hud_system(
         sim.0.set_player_tag(&new_tag);
     }
 
-    // Draw movement arrows and division counters beneath floating HUD panels.
+    // Draw cartographic country labels, movement arrows, and NATO counters beneath HUD panels.
     if let Some(state) = map_state.as_deref()
-        && let Ok((camera, cam_gtf, _)) = camera_q.single()
+        && let Ok((camera, cam_gtf, proj, _)) = camera_q.single()
     {
+        let cam_scale = match proj {
+            Projection::Orthographic(o) => o.scale,
+            _ => 1.0,
+        };
         let painter = viewport_ui.painter();
+        draw_country_labels(painter, camera, cam_gtf, cam_scale, state);
         draw_military_map_overlay(painter, camera, cam_gtf, state, &sim, &ui_state);
     }
 
-    egui::Panel::top("hoc_top_bar").show(&mut viewport_ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.strong(loc.0.t("game-title"));
-            ui.separator();
+    egui::Panel::top("hoc_top_bar")
+        .frame(theme::top_bar_frame())
+        .show(&mut viewport_ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_min_width(142.0);
+                    ui.colored_label(
+                        palette::COPPER_GLOW,
+                        egui::RichText::new(loc.0.t("game-title").to_uppercase())
+                            .strong()
+                            .size(13.0),
+                    );
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("player_tag_combo")
+                            .width(56.0)
+                            .selected_text(&ui_state.player_tag)
+                            .show_ui(ui, |ui| {
+                                for tag in PLAYABLE_TAGS {
+                                    ui.selectable_value(
+                                        &mut ui_state.player_tag,
+                                        tag.to_string(),
+                                        tag,
+                                    );
+                                }
+                            });
+                        let mil = sim.0.military();
+                        let div_cnt = mil.divisions_for_country(&ui_state.player_tag);
+                        let docks = mil
+                            .dockyards
+                            .get(&ui_state.player_tag)
+                            .copied()
+                            .unwrap_or(0);
+                        ui.small(format!(
+                            "{}:{div_cnt}  {}:{docks}",
+                            loc.0.t("hud-divs"),
+                            loc.0.t("hud-dockyards")
+                        ));
+                    });
+                });
+                ui.separator();
 
-            // Country selector.
-            egui::ComboBox::from_id_salt("player_tag_combo")
-                .width(56.0)
-                .selected_text(&ui_state.player_tag)
-                .show_ui(ui, |ui| {
-                    for tag in PLAYABLE_TAGS {
-                        ui.selectable_value(&mut ui_state.player_tag, tag.to_string(), tag);
-                    }
+                // Center: resource ticker strip + navigation tabs.
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(ce) = sim.0.economy().countries.get(&ui_state.player_tag) {
+                            let fmt_res = |ui: &mut egui::Ui, label: &str, val: i64, d: i64| {
+                                let sign = if d >= 0 { "+" } else { "" };
+                                let col = if d >= 0 {
+                                    palette::CREAM_TEXT
+                                } else {
+                                    palette::ALERT_CRIMSON
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!("{label}:{val}"))
+                                        .strong()
+                                        .color(palette::CREAM_TEXT)
+                                        .size(11.5),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("({sign}{d})"))
+                                        .color(col)
+                                        .size(10.0),
+                                );
+                            };
+                            fmt_res(
+                                ui,
+                                &loc.0.t("hud-energy"),
+                                ce.stockpile.energy.to_num::<i64>(),
+                                ce.daily_delta.energy.to_num::<i64>(),
+                            );
+                            fmt_res(
+                                ui,
+                                &loc.0.t("hud-metal"),
+                                ce.stockpile.metal.to_num::<i64>(),
+                                ce.daily_delta.metal.to_num::<i64>(),
+                            );
+                            fmt_res(
+                                ui,
+                                &loc.0.t("hud-rares"),
+                                ce.stockpile.rares.to_num::<i64>(),
+                                ce.daily_delta.rares.to_num::<i64>(),
+                            );
+                            fmt_res(
+                                ui,
+                                &loc.0.t("hud-oil"),
+                                ce.stockpile.oil.to_num::<i64>(),
+                                ce.daily_delta.oil.to_num::<i64>(),
+                            );
+                            fmt_res(
+                                ui,
+                                &loc.0.t("hud-supplies"),
+                                ce.stockpile.supplies.to_num::<i64>(),
+                                ce.daily_delta.supplies.to_num::<i64>(),
+                            );
+                            ui.separator();
+                            ui.colored_label(
+                                palette::COPPER_BRIGHT,
+                                format!(
+                                    "{}:{}/{}",
+                                    loc.0.t("hud-ic"),
+                                    ce.effective_ic.to_num::<i64>(),
+                                    ce.base_ic.to_num::<i64>()
+                                ),
+                            );
+                            ui.label(format!(
+                                "{}:{}k",
+                                loc.0.t("hud-mp"),
+                                ce.manpower_pool_k.to_num::<i64>()
+                            ));
+                            ui.label(format!(
+                                "{}:{}%",
+                                loc.0.t("hud-sat"),
+                                ce.avg_satisfaction().to_num::<i64>()
+                            ));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.toggle_value(&mut ui_state.show_econ, loc.0.t("hud-panel-economy"));
+                        ui.toggle_value(&mut ui_state.show_prod, loc.0.t("hud-panel-production"));
+                        ui.toggle_value(&mut ui_state.show_trade, loc.0.t("hud-panel-trade"));
+                        ui.toggle_value(&mut ui_state.show_army, loc.0.t("hud-panel-army"));
+                        ui.toggle_value(&mut ui_state.show_dip, loc.0.t("hud-panel-diplomacy"));
+                        ui.toggle_value(&mut ui_state.show_tech, loc.0.t("hud-panel-tech"));
+                        let ev_pending = sim.0.events().pending_player_events.len();
+                        let ev_label = if ev_pending > 0 {
+                            format!("{} ({ev_pending})", loc.0.t("hud-panel-events"))
+                        } else {
+                            loc.0.t("hud-panel-events")
+                        };
+                        ui.toggle_value(&mut ui_state.show_events, ev_label);
+                        let wars = sim.0.military().active_wars_for(&ui_state.player_tag);
+                        if wars > 0 {
+                            ui.separator();
+                            ui.colored_label(
+                                palette::ALERT_CRIMSON,
+                                format!("{}: {wars}", loc.0.t("hud-wars")),
+                            );
+                        }
+                        if !ui_state.selected_divs.is_empty() {
+                            ui.separator();
+                            ui.colored_label(
+                                palette::GOLD_SELECT,
+                                format!(
+                                    "{}: {}",
+                                    loc.0.t("army-selected"),
+                                    ui_state.selected_divs.len()
+                                ),
+                            );
+                        }
+                        if let Some(msg) = &ui_state.last_status {
+                            ui.separator();
+                            ui.small(egui::RichText::new(msg).color(palette::MUTED_TEXT));
+                        }
+                    });
                 });
 
-            // Live resource tickers.
-            if let Some(ce) = sim.0.economy().countries.get(&ui_state.player_tag) {
-                ui.separator();
-                let fmt_res = |label: &str, val: i64, d: i64| {
-                    let sign = if d >= 0 { "+" } else { "" };
-                    format!("{label}:{val}({sign}{d})")
-                };
-                ui.label(fmt_res(
-                    &loc.0.t("hud-energy"),
-                    ce.stockpile.energy.to_num::<i64>(),
-                    ce.daily_delta.energy.to_num::<i64>(),
-                ));
-                ui.label(fmt_res(
-                    &loc.0.t("hud-metal"),
-                    ce.stockpile.metal.to_num::<i64>(),
-                    ce.daily_delta.metal.to_num::<i64>(),
-                ));
-                ui.label(fmt_res(
-                    &loc.0.t("hud-rares"),
-                    ce.stockpile.rares.to_num::<i64>(),
-                    ce.daily_delta.rares.to_num::<i64>(),
-                ));
-                ui.label(fmt_res(
-                    &loc.0.t("hud-oil"),
-                    ce.stockpile.oil.to_num::<i64>(),
-                    ce.daily_delta.oil.to_num::<i64>(),
-                ));
-                ui.label(fmt_res(
-                    &loc.0.t("hud-supplies"),
-                    ce.stockpile.supplies.to_num::<i64>(),
-                    ce.daily_delta.supplies.to_num::<i64>(),
-                ));
-                ui.separator();
-                ui.label(format!(
-                    "{}:{}/{}",
-                    loc.0.t("hud-ic"),
-                    ce.effective_ic.to_num::<i64>(),
-                    ce.base_ic.to_num::<i64>()
-                ));
-                ui.label(format!(
-                    "{}:{}k",
-                    loc.0.t("hud-mp"),
-                    ce.manpower_pool_k.to_num::<i64>()
-                ));
-                ui.label(format!(
-                    "{}:{}%",
-                    loc.0.t("hud-sat"),
-                    ce.avg_satisfaction().to_num::<i64>()
-                ));
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(loc.0.t("hud-toggle-lang")).clicked() {
-                    loc.0.toggle_locale();
-                }
-                if ui
-                    .selectable_label(inspector.0, loc.0.t("hud-toggle-inspector"))
-                    .clicked()
-                {
-                    inspector.0 = !inspector.0;
-                }
-                ui.separator();
-                let mut speed_level = sim.0.clock().speed.level();
-                if ui.button("+").clicked() {
-                    speed_level = speed_level.saturating_add(1);
-                }
-                ui.label(format!("{speed_level}/{}", GameSpeed::MAX));
-                if ui.button("-").clicked() {
-                    speed_level = speed_level.saturating_sub(1);
-                }
-                if speed_level != sim.0.clock().speed.level() {
-                    sim.0.clock_mut().speed = GameSpeed::new(speed_level);
-                }
-
-                let paused = sim.0.clock().paused;
-                let pkey = if paused { "hud-paused" } else { "hud-running" };
-                if ui.selectable_label(!paused, loc.0.t(pkey)).clicked() {
-                    sim.0.clock_mut().paused = !paused;
-                }
-                let d = sim.0.clock().date;
-                ui.label(format!(
-                    "{:04}-{:02}-{:02} {:02}h",
-                    d.year, d.month, d.day, d.hour
-                ));
+                // Right: circular World Tension brass gauge, date, speed, lang/F12.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            if ui.small_button(loc.0.t("hud-toggle-lang")).clicked() {
+                                loc.0.toggle_locale();
+                            }
+                            if ui
+                                .selectable_label(inspector.0, loc.0.t("hud-toggle-inspector"))
+                                .clicked()
+                            {
+                                inspector.0 = !inspector.0;
+                            }
+                            let d = sim.0.clock().date;
+                            ui.strong(format!(
+                                "{:04}-{:02}-{:02} {:02}h",
+                                d.year, d.month, d.day, d.hour
+                            ));
+                        });
+                        ui.horizontal(|ui| {
+                            let mut speed_level = sim.0.clock().speed.level();
+                            if ui.small_button("+").clicked() {
+                                speed_level = speed_level.saturating_add(1);
+                            }
+                            ui.label(format!("{speed_level}/{}", GameSpeed::MAX));
+                            if ui.small_button("-").clicked() {
+                                speed_level = speed_level.saturating_sub(1);
+                            }
+                            if speed_level != sim.0.clock().speed.level() {
+                                sim.0.clock_mut().speed = GameSpeed::new(speed_level);
+                            }
+                            let paused = sim.0.clock().paused;
+                            let pkey = if paused { "hud-paused" } else { "hud-running" };
+                            if ui.selectable_label(!paused, loc.0.t(pkey)).clicked() {
+                                sim.0.clock_mut().paused = !paused;
+                            }
+                        });
+                    });
+                    theme::draw_tension_gauge(ui, sim.0.diplomacy().world_tension);
+                });
             });
         });
-
-        ui.horizontal(|ui| {
-            ui.toggle_value(&mut ui_state.show_econ, loc.0.t("hud-panel-economy"));
-            ui.toggle_value(&mut ui_state.show_prod, loc.0.t("hud-panel-production"));
-            ui.toggle_value(&mut ui_state.show_trade, loc.0.t("hud-panel-trade"));
-            ui.toggle_value(&mut ui_state.show_army, loc.0.t("hud-panel-army"));
-            ui.toggle_value(&mut ui_state.show_dip, loc.0.t("hud-panel-diplomacy"));
-            ui.toggle_value(&mut ui_state.show_tech, loc.0.t("hud-panel-tech"));
-            let ev_pending = sim.0.events().pending_player_events.len();
-            let ev_label = if ev_pending > 0 {
-                format!("{} ({ev_pending})", loc.0.t("hud-panel-events"))
-            } else {
-                loc.0.t("hud-panel-events")
-            };
-            ui.toggle_value(&mut ui_state.show_events, ev_label);
-            ui.separator();
-            let wt = sim.0.diplomacy().world_tension;
-            let wt_color = if wt >= 60 {
-                egui::Color32::from_rgb(245, 92, 82)
-            } else if wt >= 25 {
-                egui::Color32::from_rgb(242, 194, 88)
-            } else {
-                egui::Color32::from_rgb(164, 214, 152)
-            };
-            ui.colored_label(wt_color, format!("{}: {wt}%", loc.0.t("hud-tension")));
-            ui.separator();
-            let mil = sim.0.military();
-            let div_cnt = mil.divisions_for_country(&ui_state.player_tag);
-            let docks = mil
-                .dockyards
-                .get(&ui_state.player_tag)
-                .copied()
-                .unwrap_or(0);
-            let wars = mil.active_wars_for(&ui_state.player_tag);
-            ui.label(format!("{}: {div_cnt}", loc.0.t("hud-divs")));
-            ui.label(format!("{}: {docks}", loc.0.t("hud-dockyards")));
-            if wars > 0 {
-                ui.colored_label(
-                    egui::Color32::from_rgb(245, 110, 96),
-                    format!("{}: {wars}", loc.0.t("hud-wars")),
-                );
-            } else {
-                ui.label(format!("{}: 0", loc.0.t("hud-wars")));
-            }
-            if !ui_state.selected_divs.is_empty() {
-                ui.separator();
-                ui.colored_label(
-                    egui::Color32::from_rgb(250, 214, 96),
-                    format!(
-                        "{}: {}",
-                        loc.0.t("army-selected"),
-                        ui_state.selected_divs.len()
-                    ),
-                );
-            }
-            if let Some(msg) = &ui_state.last_status {
-                ui.separator();
-                ui.weak(msg);
-            }
-        });
-    });
 
     let Some(state) = map_state.as_deref_mut() else {
         egui::Window::new(loc.0.t("game-title"))
@@ -265,7 +313,7 @@ pub fn draw_hud_system(
         {
             state.selected = Some(pid);
             let target = state.centroid_to_world(prov.centroid, 0.0);
-            if let Ok((_, _, mut cam_tf)) = camera_q.single_mut() {
+            if let Ok((_, _, _, mut cam_tf)) = camera_q.single_mut() {
                 cam_tf.translation.x = target.x;
                 cam_tf.translation.y = target.y;
             }
@@ -287,6 +335,7 @@ pub fn draw_hud_system(
     // Bottom-right map mode selector (1-5).
     egui::Window::new("map_modes")
         .title_bar(false)
+        .frame(theme::copper_panel_frame())
         .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -12.0))
         .resizable(false)
         .show(ctx, |ui| {
@@ -304,6 +353,7 @@ pub fn draw_hud_system(
     let active_id = state.selected.or(state.hovered);
     egui::Window::new("province_info")
         .title_bar(false)
+        .frame(theme::copper_panel_frame())
         .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(12.0, -12.0))
         .resizable(false)
         .show(ctx, |ui| {
@@ -507,6 +557,52 @@ pub fn draw_hud_system(
     Ok(())
 }
 
+/// Renders vintage cartographic country names centered over each homeland cluster.
+fn draw_country_labels(
+    painter: &egui::Painter,
+    camera: &Camera,
+    cam_gtf: &GlobalTransform,
+    cam_scale: f32,
+    map_state: &MapState,
+) {
+    let ref_x = cam_gtf.translation().x;
+    let clip = painter.clip_rect().expand(120.0);
+    // Keep names legible on political/diplomacy/supply views; slightly dimmer in Terrain/Resources.
+    let alpha = match map_state.mode {
+        MapMode::Political | MapMode::Diplomacy => 190,
+        _ => 115,
+    };
+
+    for lbl in &map_state.country_labels {
+        let world = map_state.centroid_to_world(lbl.centroid, ref_x);
+        let Ok(vp) = camera.world_to_viewport(cam_gtf, world.extend(0.0)) else {
+            continue;
+        };
+        let pos = egui::pos2(vp.x, vp.y);
+        if !clip.contains(pos) {
+            continue;
+        }
+        // Scale font smoothly with country homeland width and camera zoom.
+        let size = (lbl.span_px / (cam_scale * 21.0)).clamp(0.0, 28.0);
+        if size < 9.5 {
+            continue;
+        }
+        let font = egui::FontId::proportional(size);
+        let shadow_col =
+            egui::Color32::from_rgba_unmultiplied(16, 14, 12, (alpha as f32 * 0.52) as u8);
+        let ink_col = egui::Color32::from_rgba_unmultiplied(240, 232, 214, alpha);
+        // Subtle 1px drop halo for crisp contrast over borders and muted country hues.
+        painter.text(
+            pos + egui::vec2(1.0, 1.0),
+            egui::Align2::CENTER_CENTER,
+            &lbl.name,
+            font.clone(),
+            shadow_col,
+        );
+        painter.text(pos, egui::Align2::CENTER_CENTER, &lbl.name, font, ink_col);
+    }
+}
+
 fn draw_military_map_overlay(
     painter: &egui::Painter,
     camera: &Camera,
@@ -565,11 +661,11 @@ fn draw_military_map_overlay(
                 && a.distance(b) < 900.0
             {
                 let color = if is_sea {
-                    egui::Color32::from_rgba_unmultiplied(92, 224, 245, 220)
+                    egui::Color32::from_rgba_unmultiplied(104, 196, 214, 215)
                 } else if is_sel {
-                    egui::Color32::from_rgba_unmultiplied(96, 238, 128, 240)
+                    egui::Color32::from_rgba_unmultiplied(234, 178, 92, 240)
                 } else {
-                    egui::Color32::from_rgba_unmultiplied(122, 198, 118, 190)
+                    egui::Color32::from_rgba_unmultiplied(112, 186, 134, 200)
                 };
                 let width = if is_sel { 2.8 } else { 1.8 };
                 if is_sea {
@@ -583,7 +679,7 @@ fn draw_military_map_overlay(
         }
     }
 
-    // 2. Group divisions per province into compact HoI-style stack counters.
+    // 2. Group divisions per province into crisp NATO-style counters with country color stripe.
     let mut stacks: BTreeMap<u32, Vec<&Division>> = BTreeMap::new();
     for div in mil.divisions.values() {
         stacks.entry(div.province_id).or_default().push(div);
@@ -603,7 +699,7 @@ fn draw_military_map_overlay(
         let any_embarked = divs.iter().any(|d| d.is_embarked);
 
         let w = if any_selected { 44.0 } else { 38.0 };
-        let h = if any_selected { 29.0 } else { 26.0 };
+        let h = if any_selected { 28.0 } else { 25.0 };
         let rect = egui::Rect::from_center_size(center, egui::vec2(w, h));
         let base_color = country_colors
             .get(first.owner_tag.as_str())
@@ -611,53 +707,66 @@ fn draw_military_map_overlay(
             .unwrap_or(egui::Color32::from_rgb(132, 132, 132));
 
         let border_color = if any_selected {
-            egui::Color32::from_rgb(255, 224, 92)
+            palette::GOLD_SELECT
         } else if any_combat {
-            egui::Color32::from_rgb(245, 76, 62)
+            palette::ALERT_CRIMSON
         } else {
-            egui::Color32::from_rgb(18, 20, 24)
+            palette::COPPER_DIM
         };
-        let border_w = if any_selected || any_combat { 2.2 } else { 1.2 };
+        let border_w = if any_selected || any_combat { 2.0 } else { 1.1 };
 
-        // Drop shadow for legibility against terrain and borders.
+        // Crisp drop shadow and warm gunmetal/parchment NATO counter box.
         painter.rect_filled(
             rect.translate(egui::vec2(1.5, 1.5)),
-            3.0,
-            egui::Color32::from_black_alpha(120),
+            2.5,
+            egui::Color32::from_black_alpha(140),
         );
-        painter.rect_filled(rect, 3.0, base_color);
+        painter.rect_filled(rect, 2.5, palette::PARCHMENT_BG);
+        // Country identity stripe across the left margin.
+        let stripe = egui::Rect::from_min_size(rect.min, egui::vec2(5.5, rect.height()));
+        painter.rect_filled(stripe, 2.0, base_color);
         painter.rect_stroke(
             rect,
-            3.0,
+            2.5,
             egui::Stroke::new(border_w, border_color),
             egui::StrokeKind::Outside,
         );
 
-        // Label: unit short code + count if stacked.
         let code = cfg
             .and_then(|c| c.unit_type(&first.unit_type))
             .map(|u| u.short_code.as_str())
             .unwrap_or("DIV");
-        let text = if divs.len() > 1 {
-            format!("{code} x{}", divs.len())
-        } else {
-            code.to_string()
-        };
-        let lum = 0.299 * f32::from(base_color.r())
-            + 0.587 * f32::from(base_color.g())
-            + 0.114 * f32::from(base_color.b());
-        let fg = if lum > 145.0 {
-            egui::Color32::from_rgb(18, 20, 24)
-        } else {
-            egui::Color32::from_rgb(246, 246, 242)
-        };
-        painter.text(
-            center - egui::vec2(0.0, 3.0),
-            egui::Align2::CENTER_CENTER,
-            text,
-            egui::FontId::monospace(if divs.len() > 1 { 9.0 } else { 10.0 }),
-            fg,
+
+        // Geometric NATO tactical symbol in dark sepia ink.
+        let sym_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 8.0, rect.top() + 3.0),
+            egui::pos2(
+                if divs.len() > 1 {
+                    rect.right() - 12.0
+                } else {
+                    rect.right() - 4.0
+                },
+                rect.bottom() - 9.0,
+            ),
         );
+        painter.rect_stroke(
+            sym_rect,
+            1.0,
+            egui::Stroke::new(0.8, palette::SEPIA_INK),
+            egui::StrokeKind::Inside,
+        );
+        theme::draw_nato_symbol(painter, sym_rect, code, palette::SEPIA_INK);
+
+        // Stack count badge when multiple divisions share a province.
+        if divs.len() > 1 {
+            painter.text(
+                egui::pos2(rect.right() - 6.0, rect.center().y - 3.0),
+                egui::Align2::CENTER_CENTER,
+                format!("{}", divs.len()),
+                egui::FontId::monospace(9.5),
+                palette::SEPIA_INK,
+            );
+        }
 
         // Average strength & org bars at bottom of counter.
         let mut str_sum = 0.0f32;
@@ -680,12 +789,12 @@ fn draw_military_map_overlay(
         let str_frac = str_sum * inv_n;
         let org_frac = org_sum * inv_n;
 
-        let bar_w = w - 6.0;
-        let bx = rect.left() + 3.0;
+        let bar_w = w - 9.0;
+        let bx = rect.left() + 7.0;
         let str_rect =
-            egui::Rect::from_min_size(egui::pos2(bx, rect.bottom() - 8.5), egui::vec2(bar_w, 3.0));
+            egui::Rect::from_min_size(egui::pos2(bx, rect.bottom() - 7.5), egui::vec2(bar_w, 2.5));
         let org_rect =
-            egui::Rect::from_min_size(egui::pos2(bx, rect.bottom() - 4.5), egui::vec2(bar_w, 3.0));
+            egui::Rect::from_min_size(egui::pos2(bx, rect.bottom() - 4.0), egui::vec2(bar_w, 2.5));
         painter.rect_filled(str_rect, 0.0, egui::Color32::from_black_alpha(180));
         painter.rect_filled(
             egui::Rect::from_min_size(str_rect.min, egui::vec2(bar_w * str_frac, 3.0)),
@@ -970,9 +1079,18 @@ fn draw_economy_window(
                 };
                 let sat = pop.satisfaction.to_num::<f32>() / 100.0;
                 ui.label(format!("{}: {}k", loc.0.t(key), pop.count_thousands));
-                ui.add(
-                    egui::ProgressBar::new(sat)
-                        .text(format!("{}%", pop.satisfaction.to_num::<i64>())),
+                let fill = if sat >= 0.60 {
+                    palette::ORG_GREEN
+                } else if sat >= 0.35 {
+                    palette::STR_AMBER
+                } else {
+                    palette::ALERT_CRIMSON
+                };
+                theme::copper_progress_bar(
+                    ui,
+                    sat,
+                    fill,
+                    &format!("{}%", pop.satisfaction.to_num::<i64>()),
                 );
             }
         });
@@ -1058,11 +1176,16 @@ fn draw_production_window(
                             cancel_id = Some(order.id);
                         }
                     });
-                    ui.add(egui::ProgressBar::new(frac).text(format!(
-                        "{}/{} ICd",
-                        order.progress_ic_days.to_num::<i64>(),
-                        order.cost_ic_days.to_num::<i64>()
-                    )));
+                    theme::copper_progress_bar(
+                        ui,
+                        frac,
+                        palette::COPPER_MID,
+                        &format!(
+                            "{}/{} ICd",
+                            order.progress_ic_days.to_num::<i64>(),
+                            order.cost_ic_days.to_num::<i64>()
+                        ),
+                    );
                 }
                 if let Some(id) = cancel_id {
                     sim.0.economy_mut().cancel_production(&tag, id);
@@ -1224,9 +1347,18 @@ fn draw_diplomacy_window(
         .default_pos(egui::pos2(240.0, 92.0))
         .default_width(380.0)
         .show(ctx, |ui| {
-            ui.add(
-                egui::ProgressBar::new(f32::from(wt) / 100.0)
-                    .text(format!("{}: {wt}%", loc.0.t("hud-tension"))),
+            let wt_col = if wt >= 60 {
+                palette::ALERT_CRIMSON
+            } else if wt >= 25 {
+                palette::STR_AMBER
+            } else {
+                palette::ORG_GREEN
+            };
+            theme::copper_progress_bar(
+                ui,
+                f32::from(wt) / 100.0,
+                wt_col,
+                &format!("{}: {wt}%", loc.0.t("hud-tension")),
             );
             ui.separator();
             ui.strong(format!("{} — {ptag}", loc.0.t("dip-your-status")));
@@ -1370,11 +1502,16 @@ fn draw_tech_window(
                         cancel_tid = Some(slot.tech_id.clone());
                     }
                 });
-                ui.add(egui::ProgressBar::new(frac).text(format!(
-                    "{}/{}d",
-                    slot.progress_days.to_num::<i64>(),
-                    slot.cost_days.to_num::<i64>()
-                )));
+                theme::copper_progress_bar(
+                    ui,
+                    frac,
+                    palette::COPPER_BRIGHT,
+                    &format!(
+                        "{}/{}d",
+                        slot.progress_days.to_num::<i64>(),
+                        slot.cost_days.to_num::<i64>()
+                    ),
+                );
             }
             if let Some(tid) = cancel_tid {
                 sim.0.tech_mut().cancel_research(&tag, &tid);
@@ -1503,20 +1640,59 @@ fn draw_pending_event_popup(
     };
 
     let mut chosen = None;
-    egui::Window::new(loc.0.t(&ev_def.title_key))
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .collapsible(false)
-        .resizable(false)
-        .default_width(380.0)
-        .show(ctx, |ui| {
-            ui.label(loc.0.t(&ev_def.desc_key));
-            ui.add_space(8.0);
-            for (idx, opt) in ev_def.options.iter().enumerate() {
-                if ui.button(loc.0.t(&opt.label_key)).clicked() {
-                    chosen = Some(idx);
-                }
-            }
+    let frame = egui::Frame::NONE
+        .fill(palette::PANEL_BG)
+        .stroke(egui::Stroke::new(2.0, palette::COPPER_BRIGHT))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::same(10));
+    egui::Window::new(
+        egui::RichText::new(loc.0.t(&ev_def.title_key).to_uppercase())
+            .strong()
+            .color(palette::COPPER_GLOW),
+    )
+    .frame(frame)
+    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+    .collapsible(false)
+    .resizable(false)
+    .default_width(400.0)
+    .show(ctx, |ui| {
+        theme::telegraph_frame().show(ui, |ui| {
+            ui.set_min_width(356.0);
+            ui.label(
+                egui::RichText::new("SPECIAL DISPATCH  //  1936–1948")
+                    .color(palette::COPPER_DIM)
+                    .size(9.5)
+                    .strong(),
+            );
+            ui.separator();
+            ui.label(
+                egui::RichText::new(loc.0.t(&ev_def.title_key).to_uppercase())
+                    .color(palette::SEPIA_INK)
+                    .strong()
+                    .size(16.0),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(loc.0.t(&ev_def.desc_key))
+                    .color(palette::SEPIA_INK)
+                    .size(12.5),
+            );
         });
+        ui.add_space(8.0);
+        for (idx, opt) in ev_def.options.iter().enumerate() {
+            let btn = egui::Button::new(
+                egui::RichText::new(loc.0.t(&opt.label_key))
+                    .color(palette::CREAM_TEXT)
+                    .strong(),
+            )
+            .fill(palette::HEADER_PLATE)
+            .stroke(egui::Stroke::new(1.2, palette::COPPER_MID))
+            .min_size(egui::vec2(ui.available_width(), 28.0));
+            if ui.add(btn).clicked() {
+                chosen = Some(idx);
+            }
+        }
+    });
 
     if let Some(idx) = chosen {
         sim.0.choose_event_option(&ev_id, idx);

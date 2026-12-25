@@ -1,5 +1,6 @@
 mod loc;
 mod map;
+mod theme;
 mod ui;
 
 use std::time::Duration;
