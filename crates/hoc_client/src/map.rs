@@ -13,11 +13,11 @@ use bevy::render::render_resource::{
 use bevy::shader::ShaderRef;
 use bevy::sprite_render::{Material2d, MeshMaterial2d};
 use bevy_egui::EguiContexts;
-use hoc_data::map::{ProvinceKind, TerrainType, WorldMapData, pack_rgb};
-use hoc_sim::{EconomyState, SimFixed};
+use hoc_data::map::{ProvinceKind, WorldMapData, pack_rgb};
+use hoc_sim::{EconomyState, MilitaryState, SimFixed};
 use serde::Deserialize;
 
-use crate::{EconConfigFallback, SimResource};
+use crate::{EconConfigFallback, MilConfigFallback, SimResource, UiState};
 
 /// Embedded shader handle so `hoc_client.exe` works standalone without `assets/shaders/`.
 pub const WORLD_MAP_SHADER_HANDLE: Handle<Shader> =
@@ -117,6 +117,8 @@ pub struct MapState {
     pub selected: Option<u32>,
     pub dirty_lut: bool,
     pub last_econ_day: u64,
+    pub last_control_rev: u64,
+    pub right_press_pos: Option<Vec2>,
 }
 
 impl MapState {
@@ -131,6 +133,20 @@ impl MapState {
     pub fn world_size(&self) -> Vec2 {
         // Fit base width around 2048 world units so camera zooms feel natural.
         Vec2::new(2048.0, 2048.0 * (self.height as f32 / self.width as f32))
+    }
+
+    /// Converts bitmap pixel coordinates `[x, y]` to the world-space copy closest to `ref_x`.
+    pub fn centroid_to_world(&self, centroid: [u32; 2], ref_x: f32) -> Vec2 {
+        let size = self.world_size();
+        let mut x = (centroid[0] as f32 / self.width as f32 - 0.5) * size.x;
+        let y = (0.5 - centroid[1] as f32 / self.height as f32) * size.y;
+        while x - ref_x > size.x * 0.5 {
+            x -= size.x;
+        }
+        while x - ref_x < -size.x * 0.5 {
+            x += size.x;
+        }
+        Vec2::new(x, y)
     }
 
     pub fn pick_world(&self, world_pos: Vec2) -> Option<u32> {
@@ -196,6 +212,7 @@ pub fn initialize_map_when_ready(
     existing: Option<Res<MapState>>,
     meta_assets: Res<Assets<WorldMapAsset>>,
     econ_cfg: Res<EconConfigFallback>,
+    mil_cfg: Res<MilConfigFallback>,
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<WorldMapMaterial>>,
@@ -291,14 +308,15 @@ pub fn initialize_map_when_ready(
     id_image.sampler = ImageSampler::nearest();
     let id_handle = images.add(id_image);
 
-    // Initialize deterministic graph + economy in the headless simulation.
-    sim.0.initialize_world(&data, &econ_cfg.0);
+    // Initialize deterministic graph + economy + military in the headless simulation.
+    sim.0.initialize_world(&data, &econ_cfg.0, &mil_cfg.0);
 
     let lut_width = 256u32;
     let lut_height = 64u32;
     let lut_bytes = build_lut_bytes(
         &data,
         sim.0.economy(),
+        sim.0.military(),
         lut_width,
         lut_height,
         MapMode::Political,
@@ -367,9 +385,11 @@ pub fn initialize_map_when_ready(
         countries = data.countries.len(),
         land = data.land_count(),
         sea = data.sea_count(),
+        divisions = sim.0.military().divisions.len(),
         "world map initialized"
     );
 
+    let rev = sim.0.military().control_revision;
     commands.insert_resource(MapState {
         data,
         width: w,
@@ -382,6 +402,8 @@ pub fn initialize_map_when_ready(
         selected: None,
         dirty_lut: false,
         last_econ_day: 0,
+        last_control_rev: rev,
+        right_press_pos: None,
     });
     commands.remove_resource::<PendingMapAssets>();
 }
@@ -498,10 +520,12 @@ pub fn map_mode_hotkeys_system(
 pub fn map_pick_and_sync_system(
     windows: Query<&Window>,
     camera_q: Query<(&Camera, &GlobalTransform, &Projection), With<Camera2d>>,
+    keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut contexts: EguiContexts,
     map_state: Option<ResMut<MapState>>,
-    sim: Res<SimResource>,
+    mut sim: ResMut<SimResource>,
+    mut ui_state: ResMut<UiState>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<WorldMapMaterial>>,
 ) {
@@ -516,6 +540,14 @@ pub fn map_pick_and_sync_system(
         .map(|c| c.egui_wants_pointer_input())
         .unwrap_or(false);
 
+    // Prune any selected divisions that were destroyed in combat or attrition.
+    {
+        let mil = sim.0.military();
+        ui_state
+            .selected_divs
+            .retain(|id| mil.divisions.contains_key(id));
+    }
+
     if !egui_wants_pointer
         && let Ok(window) = windows.single()
         && let Some(cursor_pos) = window.cursor_position()
@@ -523,41 +555,108 @@ pub fn map_pick_and_sync_system(
     {
         let hit = state.pick_world(world_pos);
         state.hovered = hit;
+
         if mouse_buttons.just_pressed(MouseButton::Left) {
             state.selected = hit;
+            let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+            if let Some(pid) = hit {
+                let friendly_ids: Vec<u64> = sim
+                    .0
+                    .military()
+                    .divisions_in_province(pid)
+                    .into_iter()
+                    .filter(|d| d.owner_tag == ui_state.player_tag)
+                    .map(|d| d.id)
+                    .collect();
+                if shift {
+                    for id in friendly_ids {
+                        if !ui_state.selected_divs.contains(&id) {
+                            ui_state.selected_divs.push(id);
+                        }
+                    }
+                } else {
+                    ui_state.selected_divs = friendly_ids;
+                }
+            } else if !shift {
+                ui_state.selected_divs.clear();
+            }
             if state.mode == MapMode::Diplomacy {
                 state.dirty_lut = true;
             }
         }
+
+        if mouse_buttons.just_pressed(MouseButton::Right) {
+            state.right_press_pos = Some(cursor_pos);
+        }
+        if mouse_buttons.just_released(MouseButton::Right)
+            && let Some(press_pos) = state.right_press_pos.take()
+            && press_pos.distance(cursor_pos) < 6.0
+            && !ui_state.selected_divs.is_empty()
+            && let Some(dest_pid) = hit
+        {
+            let graph = sim.0.province_graph().clone();
+            let count = sim
+                .0
+                .military_mut()
+                .order_move(&ui_state.selected_divs, dest_pid, &graph);
+            let pname = state
+                .data
+                .provinces
+                .get((dest_pid - 1) as usize)
+                .map(|p| p.name.as_str())
+                .unwrap_or("?");
+            if count > 0 {
+                ui_state.last_status = Some(format!("-> {pname} ({count})"));
+            } else {
+                ui_state.last_status = Some(format!("Blocked: {pname}"));
+            }
+        }
     } else {
         state.hovered = None;
+        if !mouse_buttons.pressed(MouseButton::Right) {
+            state.right_press_pos = None;
+        }
     }
 
     let econ_day = sim.0.economy().days_simulated;
-    if econ_day != state.last_econ_day && matches!(state.mode, MapMode::Resources | MapMode::Supply)
-    {
+    let control_rev = sim.0.military().control_revision;
+    if control_rev != state.last_control_rev {
         state.dirty_lut = true;
-        state.last_econ_day = econ_day;
+    }
+    if econ_day != state.last_econ_day && state.mode == MapMode::Resources {
+        state.dirty_lut = true;
     }
 
     if state.dirty_lut {
-        let selected_owner = state
-            .selected
-            .and_then(|id| state.data.provinces.get((id - 1) as usize))
-            .and_then(|p| p.owner_tag.as_deref());
+        let selected_ctrl = state.selected.and_then(|id| {
+            sim.0
+                .military()
+                .controllers
+                .get(&id)
+                .map(String::as_str)
+                .or_else(|| {
+                    state
+                        .data
+                        .provinces
+                        .get((id - 1) as usize)
+                        .and_then(|p| p.owner_tag.as_deref())
+                })
+        });
         let bytes = build_lut_bytes(
             &state.data,
             sim.0.economy(),
+            sim.0.military(),
             256,
             64,
             state.mode,
-            selected_owner,
+            selected_ctrl,
         );
         if let Some(mut lut) = images.get_mut(&state.lut_handle) {
             lut.data = Some(bytes);
         }
         state.dirty_lut = false;
         state.last_econ_day = econ_day;
+        state.last_control_rev = control_rev;
     }
 
     let scale = match proj {
@@ -574,6 +673,7 @@ pub fn map_pick_and_sync_system(
 fn build_lut_bytes(
     data: &WorldMapData,
     econ: &EconomyState,
+    mil: &MilitaryState,
     lut_width: u32,
     lut_height: u32,
     mode: MapMode,
@@ -582,14 +682,31 @@ fn build_lut_bytes(
     let lut_slots = (lut_width as usize) * (lut_height as usize);
     let mut bytes = vec![0u8; lut_slots * 4];
     let mut country_colors: HashMap<&str, [u8; 3]> = HashMap::with_capacity(data.countries.len());
-    for c in &data.countries {
+    let mut country_indices: HashMap<&str, u8> = HashMap::with_capacity(data.countries.len());
+    for (i, c) in data.countries.iter().enumerate() {
         country_colors.insert(c.tag.as_str(), c.color);
+        country_indices.insert(c.tag.as_str(), (i + 1).min(255) as u8);
     }
 
     for prov in &data.provinces {
         if (prov.id as usize) >= lut_slots {
             continue;
         }
+        let controller_tag = mil
+            .controllers
+            .get(&prov.id)
+            .map(String::as_str)
+            .or(prov.owner_tag.as_deref());
+        let occupied =
+            prov.kind == ProvinceKind::Land && controller_tag != prov.owner_tag.as_deref();
+        let ctrl_idx = if prov.kind == ProvinceKind::Land {
+            controller_tag
+                .and_then(|t| country_indices.get(t).copied())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
         let rgb = match prov.kind {
             ProvinceKind::Sea => match mode {
                 MapMode::Terrain => [26, 62, 102],
@@ -600,12 +717,17 @@ fn build_lut_bytes(
             },
             ProvinceKind::Land => match mode {
                 MapMode::Political => {
-                    let base = prov
-                        .owner_tag
-                        .as_deref()
+                    let base = controller_tag
                         .and_then(|t| country_colors.get(t).copied())
                         .unwrap_or([138, 138, 138]);
-                    if prov.is_capital {
+                    if occupied {
+                        // Subtle warm highlight so occupied territory stands out clearly.
+                        [
+                            base[0].saturating_add(28),
+                            base[1].saturating_add(16),
+                            base[2].saturating_sub(14),
+                        ]
+                    } else if prov.is_capital {
                         [
                             base[0].saturating_add(36),
                             base[1].saturating_add(32),
@@ -638,23 +760,34 @@ fn build_lut_bytes(
                     }
                 }
                 MapMode::Supply => {
-                    let ic = econ.provinces.get(&prov.id).map(|p| p.base_ic).unwrap_or(0);
-                    if prov.is_capital || ic >= 2 {
-                        [62, 198, 92]
-                    } else if prov.is_coastal || ic > 0 || prov.victory_points > 0 {
-                        [142, 186, 82]
-                    } else if matches!(prov.terrain, TerrainType::Desert | TerrainType::Mountain) {
-                        [178, 86, 62]
+                    if mil.supplied_provinces.contains(&prov.id) {
+                        if prov.is_capital {
+                            [46, 204, 88]
+                        } else {
+                            [112, 186, 86]
+                        }
                     } else {
-                        [196, 164, 72]
+                        [198, 72, 58]
                     }
                 }
                 MapMode::Diplomacy => {
-                    let owner = prov.owner_tag.as_deref();
-                    if selected_owner.is_some() && owner == selected_owner {
-                        [76, 178, 96]
+                    if let Some(sel) = selected_owner
+                        && let Some(ctrl) = controller_tag
+                    {
+                        if ctrl == sel {
+                            [76, 178, 96]
+                        } else if mil.are_at_war(sel, ctrl) {
+                            [198, 66, 62]
+                        } else if matches!(
+                            ctrl,
+                            "GER" | "SOV" | "ENG" | "FRA" | "ITA" | "USA" | "JAP"
+                        ) {
+                            [188, 156, 84]
+                        } else {
+                            [126, 128, 132]
+                        }
                     } else if matches!(
-                        owner,
+                        controller_tag,
                         Some("GER" | "SOV" | "ENG" | "FRA" | "ITA" | "USA" | "JAP")
                     ) {
                         [188, 156, 84]
@@ -669,7 +802,8 @@ fn build_lut_bytes(
         bytes[off] = rgb[0];
         bytes[off + 1] = rgb[1];
         bytes[off + 2] = rgb[2];
-        bytes[off + 3] = 255;
+        // Alpha stores the dynamic controller index (0 for sea) so shader borders follow frontlines.
+        bytes[off + 3] = ctrl_idx;
     }
     bytes
 }

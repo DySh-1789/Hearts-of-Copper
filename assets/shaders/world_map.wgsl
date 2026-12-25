@@ -32,6 +32,14 @@ fn decode_pixel(px: i32, py: i32, w: i32, h: i32) -> vec4<u32> {
     return vec4<u32>(prov_id, b, a, 0u);
 }
 
+fn lut_country(prov_id: u32) -> u32 {
+    if (prov_id == 0u) {
+        return 0u;
+    }
+    let coord = vec2<i32>(i32(prov_id & 255u), i32(prov_id >> 8u));
+    return u32(round(textureLoad(lut_tex, coord, 0).a * 255.0));
+}
+
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let w = i32(uniforms.map_size.x);
@@ -45,7 +53,6 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let cur = decode_pixel(px, py, w, h);
     let prov_id = cur.x;
-    let country_id = cur.y;
     let is_land = cur.z > 127u;
 
     if (prov_id == 0u) {
@@ -53,7 +60,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     let lut_coord = vec2<i32>(i32(prov_id & 255u), i32(prov_id >> 8u));
-    var color = textureLoad(lut_tex, lut_coord, 0).rgb;
+    let lut_sample = textureLoad(lut_tex, lut_coord, 0);
+    var color = lut_sample.rgb;
+    let country_id = u32(round(lut_sample.a * 255.0));
 
     // Slight highlight for hovered and selected provinces.
     if (prov_id == uniforms.selected_id) {
@@ -82,10 +91,12 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let nb_land = nb.z > 127u;
         if (nb_land != is_land) {
             coast_edge = true;
-        } else if (nb.y != country_id) {
-            country_edge = true;
         } else if (nb.x != prov_id) {
-            prov_edge = true;
+            if (lut_country(nb.x) != country_id) {
+                country_edge = true;
+            } else {
+                prov_edge = true;
+            }
         }
     }
 

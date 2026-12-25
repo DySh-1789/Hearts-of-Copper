@@ -2,6 +2,7 @@ pub mod config;
 pub mod economy;
 pub mod loc;
 pub mod map;
+pub mod military;
 
 use thiserror::Error;
 

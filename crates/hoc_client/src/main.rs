@@ -11,6 +11,7 @@ use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 use bevy_inspector_egui::quick::WorldInspectorPlugin;
 use hoc_data::config::GameConfig;
 use hoc_data::economy::EconomyConfig;
+use hoc_data::military::MilitaryConfig;
 use hoc_sim::{ResourceKind, SimWorld};
 use serde::Deserialize;
 
@@ -27,6 +28,11 @@ pub struct GameConfigAsset(pub GameConfig);
 #[serde(transparent)]
 pub struct EconomyConfigAsset(pub EconomyConfig);
 
+/// Bevy asset wrapper for `assets/data/military_config.ron`.
+#[derive(Asset, TypePath, Debug, Clone, Deserialize)]
+#[serde(transparent)]
+pub struct MilitaryConfigAsset(pub MilitaryConfig);
+
 #[derive(Resource)]
 pub struct ConfigHandle(pub Handle<GameConfigAsset>);
 
@@ -34,18 +40,23 @@ pub struct ConfigHandle(pub Handle<GameConfigAsset>);
 pub struct EconConfigFallback(pub EconomyConfig);
 
 #[derive(Resource)]
+pub struct MilConfigFallback(pub MilitaryConfig);
+
+#[derive(Resource)]
 pub struct SimResource(pub SimWorld);
 
 #[derive(Resource, Default)]
 pub struct InspectorOpen(pub bool);
 
-/// Interactive UI panel toggles and draft form values for economy/production/trade.
+/// Interactive UI panel toggles and draft form values for economy/production/trade/army.
 #[derive(Resource)]
 pub struct UiState {
     pub player_tag: String,
     pub show_econ: bool,
     pub show_prod: bool,
     pub show_trade: bool,
+    pub show_army: bool,
+    pub selected_divs: Vec<u64>,
     pub draft_consumer: u8,
     pub draft_production: u8,
     pub draft_supplies: u8,
@@ -65,6 +76,8 @@ impl Default for UiState {
             show_econ: false,
             show_prod: false,
             show_trade: false,
+            show_army: false,
+            selected_divs: Vec::new(),
             draft_consumer: 24,
             draft_production: 56,
             draft_supplies: 20,
@@ -95,6 +108,9 @@ fn main() {
     let default_econ =
         EconomyConfig::from_ron_str(include_str!("../../../assets/data/economy_config.ron"))
             .expect("default economy_config.ron must be valid");
+    let default_mil =
+        MilitaryConfig::from_ron_str(include_str!("../../../assets/data/military_config.ron"))
+            .expect("default military_config.ron must be valid");
     let sim = SimWorld::new(&default_cfg, 1936);
 
     let mut app = App::new();
@@ -110,6 +126,7 @@ fn main() {
             }),
             RonAssetPlugin::<GameConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<EconomyConfigAsset>::new(&["ron"]),
+            RonAssetPlugin::<MilitaryConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<WorldMapAsset>::new(&["ron"]),
             Material2dPlugin::<WorldMapMaterial>::default(),
             EguiPlugin::default(),
@@ -120,6 +137,7 @@ fn main() {
         .init_resource::<UiState>()
         .init_resource::<SimTickTimer>()
         .insert_resource(EconConfigFallback(default_econ))
+        .insert_resource(MilConfigFallback(default_mil))
         .insert_resource(SimResource(sim))
         .add_systems(Startup, (setup_system, map::load_map_assets))
         .add_systems(

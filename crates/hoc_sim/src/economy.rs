@@ -229,6 +229,8 @@ pub struct EconomyState {
     pub trades: Vec<TradeDeal>,
     pub next_trade_id: u64,
     pub days_simulated: u64,
+    /// Completed unit production items `(owner_tag, unit_type_id, target_province)` awaiting spawn.
+    pub pending_spawns: Vec<(String, String, Option<u32>)>,
 }
 
 impl EconomyState {
@@ -355,6 +357,7 @@ impl EconomyState {
             trades: Vec::new(),
             next_trade_id: 1,
             days_simulated: 0,
+            pending_spawns: Vec::new(),
         }
     }
 
@@ -527,6 +530,7 @@ impl EconomyState {
 
         // 3. Per-country IC activation, POP satisfaction, supplies, manpower, and production queue.
         let mut factory_upgrades: Vec<u32> = Vec::new();
+        let mut spawned_units: Vec<(String, String, Option<u32>)> = Vec::new();
         for (tag, country) in &mut self.countries {
             let mut active_ic = country.base_ic;
             if energy_rate > SimFixed::ZERO {
@@ -593,11 +597,14 @@ impl EconomyState {
                 if budget >= remaining {
                     budget -= remaining;
                     let done = country.queue.remove(i);
+                    let item_id = done.item_id.clone();
                     *country.completed_items.entry(done.item_id).or_default() += 1;
-                    if done.adds_province_ic > 0
-                        && let Some(pid) = done.target_province
-                    {
-                        factory_upgrades.push(pid);
+                    if done.adds_province_ic > 0 {
+                        if let Some(pid) = done.target_province {
+                            factory_upgrades.push(pid);
+                        }
+                    } else {
+                        spawned_units.push((tag.clone(), item_id, done.target_province));
                     }
                 } else {
                     country.queue[i].progress_ic_days += budget;
@@ -616,6 +623,7 @@ impl EconomyState {
                 prov.base_ic = prov.base_ic.saturating_add(1);
             }
         }
+        self.pending_spawns.extend(spawned_units);
 
         self.days_simulated += 1;
     }

@@ -4,12 +4,14 @@ pub mod clock;
 pub mod economy;
 pub mod graph;
 pub mod math;
+pub mod military;
 pub mod save;
 
 use bevy_ecs::prelude::*;
 use hoc_data::config::GameConfig;
 use hoc_data::economy::EconomyConfig;
 use hoc_data::map::WorldMapData;
+use hoc_data::military::MilitaryConfig;
 use serde::{Deserialize, Serialize};
 
 pub use clock::{GameDate, GameSpeed, SimClock};
@@ -19,6 +21,7 @@ pub use economy::{
 };
 pub use graph::{ProvinceGraph, ProvinceId};
 pub use math::{SimFixed, SimRng};
+pub use military::{Battle, Division, MilitaryState, ProvinceNavInfo};
 pub use save::{SAVE_FORMAT_VERSION, SaveError, SaveGame, decode_save, encode_save};
 
 /// Deterministic simulation summary used for tests and lockstep checksums.
@@ -43,19 +46,35 @@ impl SimWorld {
         world.insert_resource(SimRng::from_seed(seed));
         world.insert_resource(ProvinceGraph::default());
         world.insert_resource(EconomyState::default());
+        world.insert_resource(MilitaryState::default());
 
         let mut schedule = Schedule::default();
         // Explicit chained ordering guarantees deterministic execution across platforms.
-        schedule.add_systems((clock::advance_hour_system, economy::daily_economy_system).chain());
+        schedule.add_systems(
+            (
+                clock::advance_hour_system,
+                economy::daily_economy_system,
+                military::hourly_military_system,
+            )
+                .chain(),
+        );
 
         Self { world, schedule }
     }
 
-    /// Loads map adjacency and initializes all countries/provinces in the deterministic economy.
-    pub fn initialize_world(&mut self, map: &WorldMapData, econ_cfg: &EconomyConfig) {
-        self.set_province_graph(ProvinceGraph::from_world_map(map));
-        self.world
-            .insert_resource(EconomyState::initialize_from_map(map, econ_cfg));
+    /// Loads map adjacency and initializes economy and military states deterministically.
+    pub fn initialize_world(
+        &mut self,
+        map: &WorldMapData,
+        econ_cfg: &EconomyConfig,
+        mil_cfg: &MilitaryConfig,
+    ) {
+        let graph = ProvinceGraph::from_world_map(map);
+        let economy = EconomyState::initialize_from_map(map, econ_cfg);
+        let military = MilitaryState::initialize_from_map(map, mil_cfg, &graph, &economy);
+        self.world.insert_resource(graph);
+        self.world.insert_resource(economy);
+        self.world.insert_resource(military);
     }
 
     /// Advances the simulation by exactly one hour tick.
@@ -94,6 +113,14 @@ impl SimWorld {
         self.world.resource_mut::<EconomyState>()
     }
 
+    pub fn military(&self) -> &MilitaryState {
+        self.world.resource::<MilitaryState>()
+    }
+
+    pub fn military_mut(&mut self) -> Mut<'_, MilitaryState> {
+        self.world.resource_mut::<MilitaryState>()
+    }
+
     pub fn snapshot(&self) -> SimSnapshot {
         let clock = self.clock();
         SimSnapshot {
@@ -109,6 +136,7 @@ impl SimWorld {
             clock: self.world.resource::<SimClock>().clone(),
             rng: self.world.resource::<SimRng>().clone(),
             economy: self.world.resource::<EconomyState>().clone(),
+            military: self.world.resource::<MilitaryState>().clone(),
         }
     }
 
@@ -116,6 +144,7 @@ impl SimWorld {
         self.world.insert_resource(save.clock);
         self.world.insert_resource(save.rng);
         self.world.insert_resource(save.economy);
+        self.world.insert_resource(save.military);
     }
 }
 
