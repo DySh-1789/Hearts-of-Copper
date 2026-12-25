@@ -60,8 +60,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run tests
-        run: cargo test --workspace
+      - name: Run tests (release profile to reuse build artifacts)
+        run: cargo test --workspace --release
 
       - name: Build release binaries
         run: cargo build --release -p hoc_client -p hoc_tools

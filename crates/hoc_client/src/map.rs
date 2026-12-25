@@ -11,10 +11,10 @@ use bevy::shader::ShaderRef;
 use bevy::sprite_render::{Material2d, MeshMaterial2d};
 use bevy_egui::EguiContexts;
 use hoc_data::map::{ProvinceKind, TerrainType, WorldMapData, pack_rgb};
-use hoc_sim::ProvinceGraph;
+use hoc_sim::{EconomyState, SimFixed};
 use serde::Deserialize;
 
-use crate::SimResource;
+use crate::{EconConfigFallback, SimResource};
 
 /// Bevy asset wrapper for `assets/map/world_map.ron`.
 #[derive(Asset, TypePath, Debug, Clone, Deserialize)]
@@ -100,6 +100,7 @@ pub struct MapState {
     pub hovered: Option<u32>,
     pub selected: Option<u32>,
     pub dirty_lut: bool,
+    pub last_econ_day: u64,
 }
 
 impl MapState {
@@ -151,6 +152,7 @@ pub fn initialize_map_when_ready(
     pending: Option<Res<PendingMapAssets>>,
     existing: Option<Res<MapState>>,
     meta_assets: Res<Assets<WorldMapAsset>>,
+    econ_cfg: Res<EconConfigFallback>,
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<WorldMapMaterial>>,
@@ -246,9 +248,19 @@ pub fn initialize_map_when_ready(
     id_image.sampler = ImageSampler::nearest();
     let id_handle = images.add(id_image);
 
+    // Initialize deterministic graph + economy in the headless simulation.
+    sim.0.initialize_world(&data, &econ_cfg.0);
+
     let lut_width = 256u32;
     let lut_height = 64u32;
-    let lut_bytes = build_lut_bytes(&data, lut_width, lut_height, MapMode::Political, None);
+    let lut_bytes = build_lut_bytes(
+        &data,
+        sim.0.economy(),
+        lut_width,
+        lut_height,
+        MapMode::Political,
+        None,
+    );
     let mut lut_image = Image::new(
         Extent3d {
             width: lut_width,
@@ -277,10 +289,6 @@ pub fn initialize_map_when_ready(
         id_tex: id_handle,
         lut_tex: lut_handle.clone(),
     });
-
-    // Load province graph into the deterministic simulation world.
-    let graph = ProvinceGraph::from_world_map(&data);
-    sim.0.set_province_graph(graph);
 
     let world_h = 2048.0 * (h as f32 / w as f32);
     // Span 3 copies horizontally (-1.5W .. +1.5W) with UV 0..3 for seamless Pacific wraparound.
@@ -330,6 +338,7 @@ pub fn initialize_map_when_ready(
         hovered: None,
         selected: None,
         dirty_lut: false,
+        last_econ_day: 0,
     });
     commands.remove_resource::<PendingMapAssets>();
 }
@@ -442,12 +451,14 @@ pub fn map_mode_hotkeys_system(
 }
 
 /// Updates hovered/selected province IDs from the cursor and syncs LUT + shader uniforms.
+#[allow(clippy::too_many_arguments)]
 pub fn map_pick_and_sync_system(
     windows: Query<&Window>,
     camera_q: Query<(&Camera, &GlobalTransform, &Projection), With<Camera2d>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut contexts: EguiContexts,
     map_state: Option<ResMut<MapState>>,
+    sim: Res<SimResource>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<WorldMapMaterial>>,
 ) {
@@ -479,16 +490,31 @@ pub fn map_pick_and_sync_system(
         state.hovered = None;
     }
 
+    let econ_day = sim.0.economy().days_simulated;
+    if econ_day != state.last_econ_day && matches!(state.mode, MapMode::Resources | MapMode::Supply)
+    {
+        state.dirty_lut = true;
+        state.last_econ_day = econ_day;
+    }
+
     if state.dirty_lut {
         let selected_owner = state
             .selected
             .and_then(|id| state.data.provinces.get((id - 1) as usize))
             .and_then(|p| p.owner_tag.as_deref());
-        let bytes = build_lut_bytes(&state.data, 256, 64, state.mode, selected_owner);
+        let bytes = build_lut_bytes(
+            &state.data,
+            sim.0.economy(),
+            256,
+            64,
+            state.mode,
+            selected_owner,
+        );
         if let Some(mut lut) = images.get_mut(&state.lut_handle) {
             lut.data = Some(bytes);
         }
         state.dirty_lut = false;
+        state.last_econ_day = econ_day;
     }
 
     let scale = match proj {
@@ -504,6 +530,7 @@ pub fn map_pick_and_sync_system(
 
 fn build_lut_bytes(
     data: &WorldMapData,
+    econ: &EconomyState,
     lut_width: u32,
     lut_height: u32,
     mode: MapMode,
@@ -546,18 +573,32 @@ fn build_lut_bytes(
                     }
                 }
                 MapMode::Terrain => prov.terrain.display_rgb(),
-                MapMode::Resources => match prov.terrain {
-                    TerrainType::Mountain => [168, 146, 112], // Metals
-                    TerrainType::Desert => [212, 162, 68],    // Oil / rare
-                    TerrainType::Hills => [132, 142, 152],    // Coal / iron
-                    TerrainType::Urban => [218, 92, 62],      // IC / industrial hub
-                    TerrainType::Forest => [102, 152, 86],
-                    _ => [118, 128, 108],
-                },
+                MapMode::Resources => {
+                    if let Some(pe) = econ.provinces.get(&prov.id) {
+                        if pe.base_ic >= 2 {
+                            [224, 92, 56] // Major IC hub
+                        } else if pe.deposits.oil > SimFixed::ZERO {
+                            [214, 178, 42] // Oil
+                        } else if pe.deposits.rares > SimFixed::ZERO {
+                            [72, 182, 128] // Rare materials
+                        } else if pe.deposits.metal > SimFixed::ZERO {
+                            [96, 138, 192] // Metal
+                        } else if pe.deposits.energy > SimFixed::ZERO {
+                            [184, 148, 86] // Energy/coal
+                        } else if pe.base_ic > 0 {
+                            [198, 118, 92] // Light IC
+                        } else {
+                            [94, 100, 96]
+                        }
+                    } else {
+                        [94, 100, 96]
+                    }
+                }
                 MapMode::Supply => {
-                    if prov.is_capital {
+                    let ic = econ.provinces.get(&prov.id).map(|p| p.base_ic).unwrap_or(0);
+                    if prov.is_capital || ic >= 2 {
                         [62, 198, 92]
-                    } else if prov.is_coastal || prov.victory_points > 0 {
+                    } else if prov.is_coastal || ic > 0 || prov.victory_points > 0 {
                         [142, 186, 82]
                     } else if matches!(prov.terrain, TerrainType::Desert | TerrainType::Mountain) {
                         [178, 86, 62]

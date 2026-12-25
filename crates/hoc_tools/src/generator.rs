@@ -10,7 +10,8 @@ use tracing::info;
 use voronoice::{BoundingBox, Point, VoronoiBuilder};
 
 use crate::countries_1936::{
-    CountryDef, denmark_greenland_def, is_metropolitan_gwcode, resolve_gwcode_1936,
+    CountryDef, denmark_greenland_def, is_metropolitan_gwcode, manchukuo_def, mengjiang_def,
+    resolve_gwcode_1936,
 };
 use crate::projection::MillerProjection;
 use crate::raster::{fill_rings_clipped, fill_rings_even_odd};
@@ -97,6 +98,63 @@ pub fn generate_world_map(opts: &GenOptions) -> Result<WorldMapData> {
             dropped_specks,
             "converted tiny unowned remote islets to ocean"
         );
+    }
+
+    // Carve Manchukuo (MAN) and Mengjiang (MEN) out of CShapes China (gwcode 710).
+    // Chinese warlord cliques will be added in a later pass.
+    if let Some(chi_pos) = countries.iter().position(|c| c.def.tag == "CHI") {
+        let chi_id = (chi_pos + 1) as u16;
+        let man_ring: Vec<(f64, f64)> = [
+            (115.6, 40.6),
+            (119.3, 40.0),
+            (122.4, 39.2),
+            (124.8, 39.7),
+            (129.0, 42.3),
+            (131.5, 43.0),
+            (135.5, 45.0),
+            (135.5, 54.0),
+            (118.0, 54.0),
+            (114.5, 49.5),
+            (114.5, 45.5),
+            (115.6, 41.2),
+        ]
+        .into_iter()
+        .map(|(lon, lat)| proj.project(lon, lat))
+        .collect();
+        let man_id = ensure_country(&mut countries, manchukuo_def());
+        countries[(man_id - 1) as usize].capital_px = Some(proj.project(125.32, 43.82));
+        let mut man_px = 0usize;
+        fill_rings_even_odd(&[man_ring], w, h, |x, y| {
+            let idx = (y as usize) * (w as usize) + (x as usize);
+            if country_grid[idx] == chi_id {
+                country_grid[idx] = man_id;
+                man_px += 1;
+            }
+        });
+
+        let men_ring: Vec<(f64, f64)> = [
+            (105.6, 39.4),
+            (111.5, 39.8),
+            (115.6, 40.6),
+            (117.6, 44.5),
+            (117.2, 47.0),
+            (110.5, 45.5),
+            (105.6, 43.0),
+        ]
+        .into_iter()
+        .map(|(lon, lat)| proj.project(lon, lat))
+        .collect();
+        let men_id = ensure_country(&mut countries, mengjiang_def());
+        countries[(men_id - 1) as usize].capital_px = Some(proj.project(114.88, 40.82));
+        let mut men_px = 0usize;
+        fill_rings_even_odd(&[men_ring], w, h, |x, y| {
+            let idx = (y as usize) * (w as usize) + (x as usize);
+            if country_grid[idx] == chi_id {
+                country_grid[idx] = men_id;
+                men_px += 1;
+            }
+        });
+        info!(man_px, men_px, "carved Manchukuo (MAN) and Mengjiang (MEN)");
     }
 
     // Gather per-country area, bounding box, and sample points for weighted Voronoi seeding.

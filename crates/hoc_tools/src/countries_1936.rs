@@ -125,6 +125,16 @@ pub fn denmark_greenland_def() -> CountryDef {
     c("DEN", "Denmark", [174, 118, 108], false)
 }
 
+/// Manchukuo (established 1932), carved out of CShapes `gwcode = 710` (China).
+pub fn manchukuo_def() -> CountryDef {
+    c("MAN", "Manchukuo", [220, 148, 76], false)
+}
+
+/// Mengjiang / Inner Mongolian autonomous border region, carved out of CShapes `gwcode = 710`.
+pub fn mengjiang_def() -> CountryDef {
+    c("MEN", "Mengjiang", [138, 174, 146], false)
+}
+
 /// Returns true if `gwcode` represents the metropolitan homeland (for capital assignment).
 pub fn is_metropolitan_gwcode(gwcode: i32) -> bool {
     matches!(

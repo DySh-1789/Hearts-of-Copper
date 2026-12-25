@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::economy::EconomyState;
 use crate::{SimClock, SimRng};
 
 /// Current binary save format version.
-pub const SAVE_FORMAT_VERSION: u32 = 1;
+pub const SAVE_FORMAT_VERSION: u32 = 2;
 
 /// Serializable snapshot of the deterministic simulation state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -12,6 +13,7 @@ pub struct SaveGame {
     pub format_version: u32,
     pub clock: SimClock,
     pub rng: SimRng,
+    pub economy: EconomyState,
 }
 
 #[derive(Debug, Error)]
@@ -66,6 +68,7 @@ mod tests {
             format_version: SAVE_FORMAT_VERSION,
             clock: clock.clone(),
             rng: rng.clone(),
+            economy: EconomyState::default(),
         };
         let bytes = encode_save(&save).expect("encode must succeed");
         let mut loaded = decode_save(&bytes).expect("decode must succeed");

@@ -58,7 +58,7 @@ unic-langid = "0.9.6"
 
 # Map generator tools
 shapefile = "0.9.0"
-image = "0.25.10"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 voronoice = "0.2.0"
 
 # Diagnostics, errors, testing

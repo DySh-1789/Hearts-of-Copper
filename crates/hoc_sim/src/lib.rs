@@ -1,15 +1,22 @@
 #![deny(clippy::float_arithmetic)]
 
 pub mod clock;
+pub mod economy;
 pub mod graph;
 pub mod math;
 pub mod save;
 
 use bevy_ecs::prelude::*;
 use hoc_data::config::GameConfig;
+use hoc_data::economy::EconomyConfig;
+use hoc_data::map::WorldMapData;
 use serde::{Deserialize, Serialize};
 
 pub use clock::{GameDate, GameSpeed, SimClock};
+pub use economy::{
+    CountryEcon, EconError, EconomyState, PopState, PopStratum, ProductionOrder, ProvinceEcon,
+    ResourceKind, Stockpile, TradeDeal,
+};
 pub use graph::{ProvinceGraph, ProvinceId};
 pub use math::{SimFixed, SimRng};
 pub use save::{SAVE_FORMAT_VERSION, SaveError, SaveGame, decode_save, encode_save};
@@ -35,12 +42,20 @@ impl SimWorld {
         world.insert_resource(SimClock::from_config(config));
         world.insert_resource(SimRng::from_seed(seed));
         world.insert_resource(ProvinceGraph::default());
+        world.insert_resource(EconomyState::default());
 
         let mut schedule = Schedule::default();
         // Explicit chained ordering guarantees deterministic execution across platforms.
-        schedule.add_systems((clock::advance_hour_system,).chain());
+        schedule.add_systems((clock::advance_hour_system, economy::daily_economy_system).chain());
 
         Self { world, schedule }
+    }
+
+    /// Loads map adjacency and initializes all countries/provinces in the deterministic economy.
+    pub fn initialize_world(&mut self, map: &WorldMapData, econ_cfg: &EconomyConfig) {
+        self.set_province_graph(ProvinceGraph::from_world_map(map));
+        self.world
+            .insert_resource(EconomyState::initialize_from_map(map, econ_cfg));
     }
 
     /// Advances the simulation by exactly one hour tick.
@@ -71,6 +86,14 @@ impl SimWorld {
         self.world.resource::<ProvinceGraph>()
     }
 
+    pub fn economy(&self) -> &EconomyState {
+        self.world.resource::<EconomyState>()
+    }
+
+    pub fn economy_mut(&mut self) -> Mut<'_, EconomyState> {
+        self.world.resource_mut::<EconomyState>()
+    }
+
     pub fn snapshot(&self) -> SimSnapshot {
         let clock = self.clock();
         SimSnapshot {
@@ -85,12 +108,14 @@ impl SimWorld {
             format_version: SAVE_FORMAT_VERSION,
             clock: self.world.resource::<SimClock>().clone(),
             rng: self.world.resource::<SimRng>().clone(),
+            economy: self.world.resource::<EconomyState>().clone(),
         }
     }
 
     pub fn load_save(&mut self, save: SaveGame) {
         self.world.insert_resource(save.clock);
         self.world.insert_resource(save.rng);
+        self.world.insert_resource(save.economy);
     }
 }
 

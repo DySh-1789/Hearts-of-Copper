@@ -7,10 +7,11 @@ use std::time::Duration;
 use bevy::prelude::*;
 use bevy::sprite_render::Material2dPlugin;
 use bevy_common_assets::ron::RonAssetPlugin;
-use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
+use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 use bevy_inspector_egui::quick::WorldInspectorPlugin;
 use hoc_data::config::GameConfig;
-use hoc_sim::SimWorld;
+use hoc_data::economy::EconomyConfig;
+use hoc_sim::{ResourceKind, SimWorld};
 use serde::Deserialize;
 
 use loc::LocResource;
@@ -21,14 +22,62 @@ use map::{WorldMapAsset, WorldMapMaterial};
 #[serde(transparent)]
 pub struct GameConfigAsset(pub GameConfig);
 
+/// Bevy asset wrapper for `assets/data/economy_config.ron`.
+#[derive(Asset, TypePath, Debug, Clone, Deserialize)]
+#[serde(transparent)]
+pub struct EconomyConfigAsset(pub EconomyConfig);
+
 #[derive(Resource)]
 pub struct ConfigHandle(pub Handle<GameConfigAsset>);
+
+#[derive(Resource)]
+pub struct EconConfigFallback(pub EconomyConfig);
 
 #[derive(Resource)]
 pub struct SimResource(pub SimWorld);
 
 #[derive(Resource, Default)]
 pub struct InspectorOpen(pub bool);
+
+/// Interactive UI panel toggles and draft form values for economy/production/trade.
+#[derive(Resource)]
+pub struct UiState {
+    pub player_tag: String,
+    pub show_econ: bool,
+    pub show_prod: bool,
+    pub show_trade: bool,
+    pub draft_consumer: u8,
+    pub draft_production: u8,
+    pub draft_supplies: u8,
+    pub synced_tag: String,
+    pub trade_partner: String,
+    pub trade_export_kind: ResourceKind,
+    pub trade_export_amt: u32,
+    pub trade_import_kind: ResourceKind,
+    pub trade_import_amt: u32,
+    pub last_status: Option<String>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            player_tag: "GER".to_string(),
+            show_econ: false,
+            show_prod: false,
+            show_trade: false,
+            draft_consumer: 24,
+            draft_production: 56,
+            draft_supplies: 20,
+            synced_tag: String::new(),
+            trade_partner: "SOV".to_string(),
+            trade_export_kind: ResourceKind::Energy,
+            trade_export_amt: 20,
+            trade_import_kind: ResourceKind::Oil,
+            trade_import_amt: 10,
+            last_status: None,
+        }
+    }
+}
 
 #[derive(Resource)]
 struct SimTickTimer(Timer);
@@ -43,6 +92,9 @@ fn main() {
     let default_cfg =
         GameConfig::from_ron_str(include_str!("../../../assets/data/game_config.ron"))
             .expect("default game_config.ron must be valid");
+    let default_econ =
+        EconomyConfig::from_ron_str(include_str!("../../../assets/data/economy_config.ron"))
+            .expect("default economy_config.ron must be valid");
     let sim = SimWorld::new(&default_cfg, 1936);
 
     App::new()
@@ -57,6 +109,7 @@ fn main() {
                 ..default()
             }),
             RonAssetPlugin::<GameConfigAsset>::new(&["ron"]),
+            RonAssetPlugin::<EconomyConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<WorldMapAsset>::new(&["ron"]),
             Material2dPlugin::<WorldMapMaterial>::default(),
             EguiPlugin::default(),
@@ -64,13 +117,16 @@ fn main() {
         ))
         .init_resource::<LocResource>()
         .init_resource::<InspectorOpen>()
+        .init_resource::<UiState>()
         .init_resource::<SimTickTimer>()
+        .insert_resource(EconConfigFallback(default_econ))
         .insert_resource(SimResource(sim))
         .add_systems(Startup, (setup_system, map::load_map_assets))
         .add_systems(
             Update,
             (
                 toggle_inspector_system,
+                pause_hotkey_system,
                 advance_sim_system,
                 map::initialize_map_when_ready,
                 map::map_camera_system,
@@ -95,6 +151,24 @@ fn setup_system(mut commands: Commands, asset_server: Res<AssetServer>) {
 fn toggle_inspector_system(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<InspectorOpen>) {
     if keys.just_pressed(KeyCode::F12) {
         state.0 = !state.0;
+    }
+}
+
+fn pause_hotkey_system(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut contexts: EguiContexts,
+    mut sim: ResMut<SimResource>,
+) {
+    if contexts
+        .ctx_mut()
+        .map(|c| c.egui_wants_keyboard_input())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    if keys.just_pressed(KeyCode::Space) {
+        let paused = sim.0.clock().paused;
+        sim.0.clock_mut().paused = !paused;
     }
 }
 

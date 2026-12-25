@@ -1,4 +1,5 @@
 pub mod config;
+pub mod economy;
 pub mod loc;
 pub mod map;
 
