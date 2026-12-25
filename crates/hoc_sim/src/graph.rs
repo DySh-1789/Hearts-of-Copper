@@ -16,6 +16,19 @@ pub struct ProvinceGraph {
 }
 
 impl ProvinceGraph {
+    /// Builds the deterministic adjacency graph from validated map metadata.
+    pub fn from_world_map(map: &hoc_data::map::WorldMapData) -> Self {
+        let mut graph = Self::default();
+        for prov in &map.provinces {
+            let a = ProvinceId(prov.id);
+            graph.neighbors.entry(a).or_default();
+            for &n in &prov.neighbors {
+                graph.add_undirected_edge(a, ProvinceId(n));
+            }
+        }
+        graph
+    }
+
     pub fn add_undirected_edge(&mut self, a: ProvinceId, b: ProvinceId) {
         let entry_a = self.neighbors.entry(a).or_default();
         if !entry_a.contains(&b) {
@@ -61,5 +74,33 @@ mod tests {
             .expect("path must exist");
         assert_eq!(cost, 2);
         assert_eq!(path, vec![ProvinceId(1), ProvinceId(2), ProvinceId(3)]);
+    }
+
+    #[test]
+    fn pathfinds_berlin_to_moscow_on_world_map() {
+        let map = hoc_data::map::WorldMapData::from_ron_str(include_str!(
+            "../../../assets/map/world_map.ron"
+        ))
+        .expect("valid world_map.ron");
+        let ger_cap = map
+            .countries
+            .iter()
+            .find(|c| c.tag == "GER")
+            .and_then(|c| c.capital_province)
+            .expect("GER capital");
+        let sov_cap = map
+            .countries
+            .iter()
+            .find(|c| c.tag == "SOV")
+            .and_then(|c| c.capital_province)
+            .expect("SOV capital");
+
+        let graph = ProvinceGraph::from_world_map(&map);
+        let (path, cost) = graph
+            .find_path(ProvinceId(ger_cap), ProvinceId(sov_cap))
+            .expect("path from Berlin to Moscow must exist");
+        assert!((2..50).contains(&cost));
+        assert_eq!(path.first().copied(), Some(ProvinceId(ger_cap)));
+        assert_eq!(path.last().copied(), Some(ProvinceId(sov_cap)));
     }
 }

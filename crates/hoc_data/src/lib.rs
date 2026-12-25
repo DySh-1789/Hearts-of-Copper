@@ -1,5 +1,6 @@
 pub mod config;
 pub mod loc;
+pub mod map;
 
 use thiserror::Error;
 

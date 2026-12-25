@@ -1,41 +1,15 @@
-use anyhow::Result;
-use geo::Point as GeoPoint;
-use image::RgbImage;
-use imageproc::drawing::draw_filled_rect_mut;
-use imageproc::rect::Rect;
+mod countries_1936;
+mod generator;
+mod projection;
+mod raster;
+
+use std::path::PathBuf;
+
+use anyhow::{Result, bail};
 use tracing::info;
-use voronoice::{BoundingBox, Point, VoronoiBuilder};
 
-/// Target dimensions for the Miller-projected province bitmap.
-pub const MAP_WIDTH: u32 = 8192;
-pub const MAP_HEIGHT: u32 = 3584;
-
-/// Verifies that the map-generation toolchain crates link and operate cleanly.
-fn smoke_check_pipeline() -> Result<usize> {
-    let sites = vec![
-        Point { x: 10.0, y: 10.0 },
-        Point { x: 50.0, y: 15.0 },
-        Point { x: 30.0, y: 50.0 },
-        Point { x: 80.0, y: 60.0 },
-    ];
-    let bbox = BoundingBox::new(Point { x: 50.0, y: 50.0 }, 100.0, 100.0);
-    let voronoi = VoronoiBuilder::default()
-        .set_sites(sites)
-        .set_bounding_box(bbox)
-        .build()
-        .ok_or_else(|| anyhow::anyhow!("failed to build smoke-test Voronoi diagram"))?;
-
-    let mut img = RgbImage::new(64, 64);
-    draw_filled_rect_mut(
-        &mut img,
-        Rect::at(0, 0).of_size(16, 16),
-        image::Rgb([12, 34, 56]),
-    );
-    let _centroid = GeoPoint::new(13.405_f64, 52.52_f64);
-    let _shape_type = shapefile::ShapeType::Polygon;
-
-    Ok(voronoi.iter_cells().count())
-}
+use generator::{GenOptions, generate_world_map};
+use projection::{MAP_HEIGHT, MAP_WIDTH};
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -45,22 +19,72 @@ fn main() -> Result<()> {
         )
         .init();
 
-    let cell_count = smoke_check_pipeline()?;
+    let mut args = std::env::args().skip(1);
+    let mut cshapes_shp: Option<PathBuf> = None;
+    let mut ne_land_shp: Option<PathBuf> = None;
+    let mut out_dir = PathBuf::from("assets/map");
+    let mut preview_path: Option<PathBuf> = None;
+    let mut land_target: usize = 1000;
+    let mut sea_target: usize = 200;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--cshapes" => {
+                cshapes_shp = Some(PathBuf::from(args.next().unwrap_or_default()));
+            }
+            "--ne-land" => {
+                ne_land_shp = Some(PathBuf::from(args.next().unwrap_or_default()));
+            }
+            "--out-dir" => {
+                out_dir = PathBuf::from(args.next().unwrap_or_default());
+            }
+            "--preview" => {
+                preview_path = Some(PathBuf::from(args.next().unwrap_or_default()));
+            }
+            "--land-target" => {
+                land_target = args.next().unwrap_or_default().parse()?;
+            }
+            "--sea-target" => {
+                sea_target = args.next().unwrap_or_default().parse()?;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "hoc_tools — Hearts of Copper map generator\n\
+                     Usage:\n\
+                       hoc_tools --cshapes <CShapes-2.0.shp> --ne-land <ne_50m_land.shp> \\\n\
+                         [--out-dir assets/map] [--land-target 1000] [--sea-target 200] [--preview path.png]"
+                );
+                return Ok(());
+            }
+            other => bail!("unknown argument: {other}"),
+        }
+    }
+
+    let (Some(cshapes_shp), Some(ne_land_shp)) = (cshapes_shp, ne_land_shp) else {
+        info!(
+            width = MAP_WIDTH,
+            height = MAP_HEIGHT,
+            "missing --cshapes / --ne-land; pass --help for usage"
+        );
+        return Ok(());
+    };
+
+    let map = generate_world_map(&GenOptions {
+        cshapes_shp,
+        ne_land_shp,
+        out_dir,
+        width: MAP_WIDTH,
+        height: MAP_HEIGHT,
+        land_target,
+        sea_target,
+        preview_path,
+    })?;
+
     info!(
-        width = MAP_WIDTH,
-        height = MAP_HEIGHT,
-        smoke_cells = cell_count,
-        "hoc_tools map generator skeleton ready (Milestone 2 will add Natural Earth + CShapes ingestion)"
+        countries = map.countries.len(),
+        land = map.land_count(),
+        sea = map.sea_count(),
+        "world map generation complete"
     );
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pipeline_smoke_check_succeeds() {
-        assert_eq!(smoke_check_pipeline().expect("smoke check"), 4);
-    }
 }

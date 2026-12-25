@@ -1,9 +1,11 @@
 mod loc;
+mod map;
 mod ui;
 
 use std::time::Duration;
 
 use bevy::prelude::*;
+use bevy::sprite_render::Material2dPlugin;
 use bevy_common_assets::ron::RonAssetPlugin;
 use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 use bevy_inspector_egui::quick::WorldInspectorPlugin;
@@ -12,6 +14,7 @@ use hoc_sim::SimWorld;
 use serde::Deserialize;
 
 use loc::LocResource;
+use map::{WorldMapAsset, WorldMapMaterial};
 
 /// Bevy asset wrapper for `assets/data/game_config.ron` with hot-reload support.
 #[derive(Asset, TypePath, Debug, Clone, Deserialize)]
@@ -43,6 +46,7 @@ fn main() {
     let sim = SimWorld::new(&default_cfg, 1936);
 
     App::new()
+        .insert_resource(ClearColor(Color::srgb(0.06, 0.14, 0.24)))
         .add_plugins((
             DefaultPlugins.set(WindowPlugin {
                 primary_window: Some(Window {
@@ -53,6 +57,8 @@ fn main() {
                 ..default()
             }),
             RonAssetPlugin::<GameConfigAsset>::new(&["ron"]),
+            RonAssetPlugin::<WorldMapAsset>::new(&["ron"]),
+            Material2dPlugin::<WorldMapMaterial>::default(),
             EguiPlugin::default(),
             WorldInspectorPlugin::new().run_if(inspector_is_open),
         ))
@@ -60,8 +66,18 @@ fn main() {
         .init_resource::<InspectorOpen>()
         .init_resource::<SimTickTimer>()
         .insert_resource(SimResource(sim))
-        .add_systems(Startup, setup_system)
-        .add_systems(Update, (toggle_inspector_system, advance_sim_system))
+        .add_systems(Startup, (setup_system, map::load_map_assets))
+        .add_systems(
+            Update,
+            (
+                toggle_inspector_system,
+                advance_sim_system,
+                map::initialize_map_when_ready,
+                map::map_camera_system,
+                map::map_mode_hotkeys_system,
+                map::map_pick_and_sync_system,
+            ),
+        )
         .add_systems(EguiPrimaryContextPass, ui::draw_hud_system)
         .run();
 }

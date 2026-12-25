@@ -7,9 +7,8 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-geo.workspace = true
+hoc_data.workspace = true
 image.workspace = true
-imageproc.workspace = true
 shapefile.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

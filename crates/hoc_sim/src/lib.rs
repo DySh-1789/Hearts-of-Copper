@@ -63,6 +63,14 @@ impl SimWorld {
         self.world.resource_mut::<SimClock>()
     }
 
+    pub fn set_province_graph(&mut self, graph: ProvinceGraph) {
+        self.world.insert_resource(graph);
+    }
+
+    pub fn province_graph(&self) -> &ProvinceGraph {
+        self.world.resource::<ProvinceGraph>()
+    }
+
     pub fn snapshot(&self) -> SimSnapshot {
         let clock = self.clock();
         SimSnapshot {
