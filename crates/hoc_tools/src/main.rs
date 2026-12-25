@@ -24,8 +24,8 @@ fn main() -> Result<()> {
     let mut ne_land_shp: Option<PathBuf> = None;
     let mut out_dir = PathBuf::from("assets/map");
     let mut preview_path: Option<PathBuf> = None;
-    let mut land_target: usize = 1000;
-    let mut sea_target: usize = 200;
+    let mut land_target: usize = 8000;
+    let mut sea_target: usize = 500;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {

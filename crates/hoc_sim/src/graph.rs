@@ -99,7 +99,7 @@ mod tests {
         let (path, cost) = graph
             .find_path(ProvinceId(ger_cap), ProvinceId(sov_cap))
             .expect("path from Berlin to Moscow must exist");
-        assert!((2..50).contains(&cost));
+        assert!((5..250).contains(&cost));
         assert_eq!(path.first().copied(), Some(ProvinceId(ger_cap)));
         assert_eq!(path.last().copied(), Some(ProvinceId(sov_cap)));
     }

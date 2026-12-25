@@ -246,12 +246,13 @@ pub fn initialize_map_when_ready(
     id_image.sampler = ImageSampler::nearest();
     let id_handle = images.add(id_image);
 
-    let lut_width = 4096u32;
-    let lut_bytes = build_lut_bytes(&data, lut_width, MapMode::Political, None);
+    let lut_width = 256u32;
+    let lut_height = 64u32;
+    let lut_bytes = build_lut_bytes(&data, lut_width, lut_height, MapMode::Political, None);
     let mut lut_image = Image::new(
         Extent3d {
             width: lut_width,
-            height: 1,
+            height: lut_height,
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
@@ -483,7 +484,7 @@ pub fn map_pick_and_sync_system(
             .selected
             .and_then(|id| state.data.provinces.get((id - 1) as usize))
             .and_then(|p| p.owner_tag.as_deref());
-        let bytes = build_lut_bytes(&state.data, 4096, state.mode, selected_owner);
+        let bytes = build_lut_bytes(&state.data, 256, 64, state.mode, selected_owner);
         if let Some(mut lut) = images.get_mut(&state.lut_handle) {
             lut.data = Some(bytes);
         }
@@ -504,17 +505,19 @@ pub fn map_pick_and_sync_system(
 fn build_lut_bytes(
     data: &WorldMapData,
     lut_width: u32,
+    lut_height: u32,
     mode: MapMode,
     selected_owner: Option<&str>,
 ) -> Vec<u8> {
-    let mut bytes = vec![0u8; (lut_width as usize) * 4];
+    let lut_slots = (lut_width as usize) * (lut_height as usize);
+    let mut bytes = vec![0u8; lut_slots * 4];
     let mut country_colors: HashMap<&str, [u8; 3]> = HashMap::with_capacity(data.countries.len());
     for c in &data.countries {
         country_colors.insert(c.tag.as_str(), c.color);
     }
 
     for prov in &data.provinces {
-        if prov.id >= lut_width {
+        if (prov.id as usize) >= lut_slots {
             continue;
         }
         let rgb = match prov.kind {

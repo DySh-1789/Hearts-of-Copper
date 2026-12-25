@@ -33,7 +33,7 @@ struct CountryAccum {
     pixel_count: u64,
     weighted_area: f64,
     bbox: [u32; 4], // min_x, min_y, max_x, max_y
-    sample_pts: Vec<(u32, u32)>,
+    sample_pts: Vec<(u32, u32, f64)>,
 }
 
 /// Generates `provinces.png` and `world_map.ron` from Natural Earth and CShapes 2.0 shapefiles.
@@ -408,46 +408,93 @@ fn bfs_fill_unassigned_land(
     filled
 }
 
+fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Smoothly returns `1.0` outside `[lon0..lon1, lat0..lat1]` and `min_val` deep inside,
+/// blending over `feather` degrees to avoid stretched Voronoi needles along straight lines.
+fn sparse_mask(lon: f64, lat: f64, bounds: [f64; 4], feather: f64, min_val: f64) -> f64 {
+    let [lon0, lon1, lat0, lat1] = bounds;
+    let fx0 = smoothstep(lon0 - feather, lon0 + feather, lon);
+    let fx1 = smoothstep(lon1 + feather, lon1 - feather, lon);
+    let fy0 = smoothstep(lat0 - feather, lat0 + feather, lat);
+    let fy1 = smoothstep(lat1 + feather, lat1 - feather, lat);
+    let inside = fx0 * fx1 * fy0 * fy1;
+    1.0 - inside * (1.0 - min_val)
+}
+
 fn land_density(lon: f64, lat: f64) -> f64 {
-    // High density in Europe (HoI1 core theater).
-    if (-11.0..=32.0).contains(&lon) && (36.0..=62.0).contains(&lat) {
-        return 8.5;
-    }
-    // European USSR, Scandinavia, Iberia, Balkans, Anatolia.
-    if (-11.0..=56.0).contains(&lon) && (35.0..=70.0).contains(&lat) {
-        return 4.2;
-    }
-    // Secondary theaters: Japan/Korea/E. China, India, Eastern USA, Maghreb/Levant.
-    if ((110.0..=146.0).contains(&lon) && (22.0..=46.0).contains(&lat))
-        || ((68.0..=92.0).contains(&lon) && (8.0..=34.0).contains(&lat))
-        || ((-98.0..=-66.0).contains(&lon) && (25.0..=49.0).contains(&lat))
-        || ((-10.0..=42.0).contains(&lon) && (28.0..=37.0).contains(&lat))
-    {
-        return 2.0;
-    }
-    // Sparse regions: Arctic, Siberia, Sahara, Amazon, Australian Outback.
-    if lat > 63.0
-        || (lon > 62.0 && lat > 53.0)
-        || ((-17.0..=36.0).contains(&lon) && (14.0..=29.0).contains(&lat))
-        || ((-74.0..=-48.0).contains(&lon) && (-12.0..=4.0).contains(&lat))
-        || ((116.0..=142.0).contains(&lon) && (-31.0..=-18.0).contains(&lat))
-    {
-        return 0.25;
-    }
-    0.70
+    // Base theater density with smooth ramps (no hard seams).
+    let mut d = 0.85_f64;
+
+    // Core Europe boost (soft transition to European USSR & Balkans).
+    let eu_core = smoothstep(-14.0, -6.0, lon)
+        * smoothstep(38.0, 26.0, lon)
+        * smoothstep(33.0, 39.0, lat)
+        * smoothstep(66.0, 58.0, lat);
+    let eu_broad = smoothstep(-14.0, -6.0, lon)
+        * smoothstep(66.0, 50.0, lon)
+        * smoothstep(32.0, 38.0, lat)
+        * smoothstep(73.0, 62.0, lat);
+    d = d.max(0.85 + 4.2 * eu_broad + 5.0 * eu_core);
+
+    // Secondary theaters: Eastern China, Japan/Korea, India, Eastern USA, Maghreb/Levant.
+    let e_asia = smoothstep(98.0, 110.0, lon)
+        * smoothstep(148.0, 140.0, lon)
+        * smoothstep(16.0, 24.0, lat)
+        * smoothstep(50.0, 42.0, lat);
+    let india = smoothstep(64.0, 72.0, lon)
+        * smoothstep(96.0, 88.0, lon)
+        * smoothstep(6.0, 12.0, lat)
+        * smoothstep(36.0, 28.0, lat);
+    let e_usa = smoothstep(-106.0, -90.0, lon)
+        * smoothstep(-64.0, -72.0, lon)
+        * smoothstep(23.0, 29.0, lat)
+        * smoothstep(53.0, 45.0, lat);
+    let med_south = smoothstep(-12.0, -4.0, lon)
+        * smoothstep(46.0, 36.0, lon)
+        * smoothstep(26.0, 32.0, lat)
+        * smoothstep(40.0, 35.0, lat);
+    d = d.max(0.85 + 2.2 * e_asia.max(india).max(e_usa).max(med_south));
+
+    // Smoothly attenuate the 6 requested sparse regions:
+    // 1. Siberia & Russian Far East
+    d *= sparse_mask(lon, lat, [58.0, 185.0, 52.0, 85.0], 7.0, 0.04);
+    d *= sparse_mask(lon, lat, [118.0, 185.0, 48.0, 85.0], 6.0, 0.06);
+    // 2. Sahara desert
+    d *= sparse_mask(lon, lat, [-18.0, 38.0, 14.0, 31.0], 5.0, 0.05);
+    // 3. Western China (Xinjiang, Tibet, Qinghai, western Gansu) — spare northern India slightly
+    let in_india =
+        smoothstep(68.0, 74.0, lon) * smoothstep(95.0, 89.0, lon) * smoothstep(35.0, 27.0, lat);
+    let wc_factor = sparse_mask(lon, lat, [74.0, 106.0, 28.0, 50.0], 6.0, 0.05);
+    d *= 1.0 - (1.0 - wc_factor) * (1.0 - 0.8 * in_india);
+    // 4. Northern Canada & Greenland
+    d *= sparse_mask(lon, lat, [-145.0, -48.0, 54.0, 85.0], 6.0, 0.04);
+    d *= sparse_mask(lon, lat, [-76.0, -8.0, 58.0, 85.0], 5.0, 0.04);
+    // 5. Amazon basin
+    d *= sparse_mask(lon, lat, [-75.0, -46.0, -14.0, 6.0], 6.0, 0.05);
+    // 6. Australia (very sparse interior, modest coasts)
+    d *= sparse_mask(lon, lat, [110.0, 156.0, -42.0, -9.0], 4.0, 0.25);
+    d *= sparse_mask(lon, lat, [116.0, 146.0, -34.0, -14.0], 5.0, 0.20);
+    // Arabian desert
+    d *= sparse_mask(lon, lat, [37.0, 60.0, 13.0, 31.0], 4.0, 0.14);
+
+    d.max(0.03)
 }
 
 fn sea_density(lon: f64, lat: f64) -> f64 {
     // Mediterranean, Baltic, North Sea, English Channel, Black Sea.
     if (-10.0..=42.0).contains(&lon) && (30.0..=64.0).contains(&lat) {
-        return 4.2;
+        return 4.5;
     }
     // Caribbean, East/South China Seas, Sea of Japan, Red Sea, Persian Gulf.
     if ((-98.0..=-58.0).contains(&lon) && (10.0..=30.0).contains(&lat))
         || ((104.0..=146.0).contains(&lon) && (0.0..=46.0).contains(&lat))
         || ((32.0..=60.0).contains(&lon) && (12.0..=30.0).contains(&lat))
     {
-        return 2.0;
+        return 2.4;
     }
     0.55
 }
@@ -476,17 +523,19 @@ fn gather_country_stats(
             acc.bbox[2] = acc.bbox[2].max(xu);
             acc.bbox[3] = acc.bbox[3].max(yu);
 
-            if x % 8 == 0 && y % 8 == 0 {
+            if x % 4 == 0 && y % 4 == 0 {
                 let (lon, lat) = proj.unproject(x as f64 + 0.5, lat_cache_y);
                 let cos_lat = lat.to_radians().cos().max(0.12);
-                let weight = land_density(lon, lat) * cos_lat * cos_lat;
-                acc.weighted_area += weight * 64.0;
-                acc.sample_pts.push((xu, yu));
+                let density = land_density(lon, lat);
+                let area_weight = density * cos_lat * cos_lat;
+                acc.weighted_area += area_weight * 16.0;
+                // Keep linear-scale seed weight so sparse areas truly stay large relative to dense ones.
+                acc.sample_pts.push((xu, yu, (density * cos_lat).max(0.01)));
             }
         }
     }
 
-    // Ensure tiny countries (smaller than stride 8) still get a weighted area and sample point.
+    // Ensure tiny countries (smaller than stride 4) still get a weighted area and sample point.
     for y in 0..h {
         let row = y * w;
         for x in 0..w {
@@ -497,8 +546,9 @@ fn gather_country_stats(
             let acc = &mut countries[(cid - 1) as usize];
             if acc.sample_pts.is_empty() {
                 let (lon, lat) = proj.unproject(x as f64 + 0.5, y as f64 + 0.5);
-                acc.weighted_area = land_density(lon, lat) * (acc.pixel_count as f64);
-                acc.sample_pts.push((x as u32, y as u32));
+                let d = land_density(lon, lat);
+                acc.weighted_area = d * (acc.pixel_count as f64);
+                acc.sample_pts.push((x as u32, y as u32, d.max(0.01)));
             }
         }
     }
@@ -522,7 +572,7 @@ fn allocate_province_counts(countries: &[CountryAccum], target: usize) -> Vec<us
             if c.pixel_count == 0 {
                 0.0
             } else {
-                c.weighted_area.max(1.0).powf(0.80)
+                c.weighted_area.max(1.0).powf(0.88)
             }
         })
         .collect();
@@ -540,8 +590,10 @@ fn allocate_province_counts(countries: &[CountryAccum], target: usize) -> Vec<us
             0.0
         };
         let base = exact.floor() as usize;
-        // Clamp very tiny countries to a sensible max based on pixel area.
-        let max_allowed = (countries[idx].pixel_count / 250).max(1) as usize;
+        // Allow ~7x7 px minimum provinces at 8192x3584 so dense European powers keep full resolution.
+        let max_allowed = (countries[idx].pixel_count / 45)
+            .max(1)
+            .min(countries[idx].sample_pts.len().max(1) as u64) as usize;
         let val = (min_each + base).min(max_allowed);
         counts[idx] = val;
         assigned += val;
@@ -554,13 +606,15 @@ fn allocate_province_counts(countries: &[CountryAccum], target: usize) -> Vec<us
     let mut cursor = 0usize;
     while assigned < target && !fracs.is_empty() {
         let idx = fracs[cursor % fracs.len()].0;
-        let max_allowed = (countries[idx].pixel_count / 250).max(1) as usize;
+        let max_allowed = (countries[idx].pixel_count / 45)
+            .max(1)
+            .min(countries[idx].sample_pts.len().max(1) as u64) as usize;
         if counts[idx] < max_allowed {
             counts[idx] += 1;
             assigned += 1;
         }
         cursor += 1;
-        if cursor > fracs.len() * 100 {
+        if cursor > fracs.len() * 400 {
             break;
         }
     }
@@ -568,9 +622,10 @@ fn allocate_province_counts(countries: &[CountryAccum], target: usize) -> Vec<us
     counts
 }
 
-/// Picks `k` well-spaced points from `candidates` using deterministic farthest-point sampling.
+/// Picks `k` well-spaced points from weighted `candidates` `(x, y, weight)`.
+/// Maximizes `min_dist_sq * weight` so dense theaters get tight provinces and sparse regions stay vast.
 fn farthest_point_samples(
-    candidates: &[(u32, u32)],
+    candidates: &[(u32, u32, f64)],
     k: usize,
     wrap_width: Option<f64>,
 ) -> Vec<Point> {
@@ -579,14 +634,36 @@ fn farthest_point_samples(
     }
     let k = k.min(candidates.len());
 
-    // Cap candidate pool deterministically for O(k * pool) speed on giant countries/oceans.
-    let max_pool = 2400usize;
-    let step = (candidates.len() / max_pool).max(1);
-    let pool: Vec<(f64, f64)> = candidates
-        .iter()
-        .step_by(step)
-        .map(|&(x, y)| (f64::from(x) + 0.5, f64::from(y) + 0.5))
-        .collect();
+    // Stratify pool so high-density metropolitan areas (Britain, France, E. China, European USSR)
+    // are never starved by vast low-density colonies or Siberia.
+    let mut high = Vec::new();
+    let mut low = Vec::new();
+    for &c in candidates {
+        if c.2 >= 1.2 {
+            high.push(c);
+        } else {
+            low.push(c);
+        }
+    }
+
+    let high_step = (high.len() / 5500).max(1);
+    let low_step = (low.len() / 2500).max(1);
+    let mut pool: Vec<(f64, f64, f64)> =
+        Vec::with_capacity(high.len() / high_step + low.len() / low_step + 2);
+    for &(x, y, w) in high.iter().step_by(high_step) {
+        pool.push((f64::from(x) + 0.5, f64::from(y) + 0.5, w));
+    }
+    for &(x, y, w) in low.iter().step_by(low_step) {
+        pool.push((f64::from(x) + 0.5, f64::from(y) + 0.5, w));
+    }
+    if pool.len() < k {
+        pool.clear();
+        let step = (candidates.len() / k.max(1)).max(1);
+        for &(x, y, w) in candidates.iter().step_by(step) {
+            pool.push((f64::from(x) + 0.5, f64::from(y) + 0.5, w));
+        }
+    }
+    let k = k.min(pool.len());
 
     let dist_sq = |a: (f64, f64), b: (f64, f64)| -> f64 {
         let mut dx = (a.0 - b.0).abs();
@@ -597,23 +674,35 @@ fn farthest_point_samples(
         dx * dx + dy * dy
     };
 
+    // Start from the highest-weight point near the center of that stratum.
+    let first_idx = pool
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.2.total_cmp(&b.1.2))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+
     let mut chosen = Vec::with_capacity(k);
-    chosen.push(pool[pool.len() / 2]);
-    let mut min_d2: Vec<f64> = pool.iter().map(|&p| dist_sq(p, chosen[0])).collect();
+    chosen.push((pool[first_idx].0, pool[first_idx].1));
+    let mut min_d2: Vec<f64> = pool
+        .iter()
+        .map(|p| dist_sq((p.0, p.1), chosen[0]))
+        .collect();
 
     for _ in 1..k {
         let mut best_i = 0usize;
-        let mut best_d = -1.0f64;
-        for (i, &d) in min_d2.iter().enumerate() {
-            if d > best_d {
-                best_d = d;
+        let mut best_score = -1.0f64;
+        for (i, &d2) in min_d2.iter().enumerate() {
+            let score = d2 * pool[i].2;
+            if score > best_score {
+                best_score = score;
                 best_i = i;
             }
         }
-        let next = pool[best_i];
+        let next = (pool[best_i].0, pool[best_i].1);
         chosen.push(next);
-        for (i, &p) in pool.iter().enumerate() {
-            let d = dist_sq(p, next);
+        for (i, p) in pool.iter().enumerate() {
+            let d = dist_sq((p.0, p.1), next);
             if d < min_d2[i] {
                 min_d2[i] = d;
             }
@@ -750,8 +839,8 @@ fn partition_sea_voronoi(
             let (lon, lat) = proj.unproject(f64::from(x) + 0.5, f64::from(y) + 0.5);
             let dens = sea_density(lon, lat);
             let hash = ((u64::from(x) * 73856093) ^ (u64::from(y) * 19349663)) % 1000;
-            if (hash as f64 / 1000.0) < (dens / 4.2).min(1.0) {
-                candidates.push((x, y));
+            if (hash as f64 / 1000.0) < (dens / 4.5).min(1.0) {
+                candidates.push((x, y, dens));
             }
         }
     }

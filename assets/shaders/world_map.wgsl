@@ -52,7 +52,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(0.015, 0.045, 0.095, 1.0);
     }
 
-    var color = textureLoad(lut_tex, vec2<i32>(i32(prov_id), 0), 0).rgb;
+    let lut_coord = vec2<i32>(i32(prov_id & 255u), i32(prov_id >> 8u));
+    var color = textureLoad(lut_tex, lut_coord, 0).rgb;
 
     // Slight highlight for hovered and selected provinces.
     if (prov_id == uniforms.selected_id) {

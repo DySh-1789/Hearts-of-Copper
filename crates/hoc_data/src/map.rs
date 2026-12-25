@@ -228,8 +228,8 @@ mod tests {
             WorldMapData::from_ron_str(raw).expect("generated world_map.ron must validate");
         assert_eq!(parsed.map_width, 8192);
         assert_eq!(parsed.map_height, 3584);
-        assert_eq!(parsed.land_count(), 1000);
-        assert_eq!(parsed.sea_count(), 200);
+        assert_eq!(parsed.land_count(), 8000);
+        assert_eq!(parsed.sea_count(), 500);
         assert!(parsed.countries.len() >= 60);
     }
 }
