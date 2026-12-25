@@ -187,3 +187,6 @@ ev-pearl-title = Strike South: Pearl Harbor
 ev-pearl-desc = Launch a surprise Pacific offensive against the United States and join the Axis.
 ev-pearl-opt-a = Strike Pearl Harbor
 ev-pearl-opt-b = Avoid war with America
+hud-ai-on = AI: ON
+hud-ai-off = AI: OFF
+hud-ai-decisions = AI decisions

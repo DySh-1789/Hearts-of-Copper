@@ -209,6 +209,21 @@ pub fn draw_hud_system(
                             loc.0.t("hud-panel-events")
                         };
                         ui.toggle_value(&mut ui_state.show_events, ev_label);
+                        ui.separator();
+                        let ai_on = sim.0.ai().enabled;
+                        let ai_decisions = sim.0.ai().decisions_made;
+                        let ai_label = if ai_on {
+                            loc.0.t("hud-ai-on")
+                        } else {
+                            loc.0.t("hud-ai-off")
+                        };
+                        let ai_btn = ui.selectable_label(ai_on, ai_label).on_hover_text(format!(
+                            "{}: {ai_decisions}",
+                            loc.0.t("hud-ai-decisions")
+                        ));
+                        if ai_btn.clicked() {
+                            sim.0.ai_mut().enabled = !ai_on;
+                        }
                         let wars = sim.0.military().active_wars_for(&ui_state.player_tag);
                         if wars > 0 {
                             ui.separator();
@@ -1360,6 +1375,16 @@ fn draw_diplomacy_window(
                 wt_col,
                 &format!("{}: {wt}%", loc.0.t("hud-tension")),
             );
+            let ai_status = if sim.0.ai().enabled {
+                loc.0.t("hud-ai-on")
+            } else {
+                loc.0.t("hud-ai-off")
+            };
+            ui.small(format!(
+                "{ai_status} · {}: {}",
+                loc.0.t("hud-ai-decisions"),
+                sim.0.ai().decisions_made
+            ));
             ui.separator();
             ui.strong(format!("{} — {ptag}", loc.0.t("dip-your-status")));
             let fac_label = p_fac

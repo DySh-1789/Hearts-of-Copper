@@ -65,6 +65,9 @@ pub struct MilitaryState {
     pub next_div_id: u64,
     /// Monotonic counter bumped whenever province control, supply, or war state changes.
     pub control_revision: u64,
+    /// Cached control_revision and per-country positive-supply flags from the last BFS pass.
+    pub last_supply_rev: u64,
+    pub last_supply_flags: BTreeMap<String, bool>,
 }
 
 impl MilitaryState {
@@ -112,6 +115,8 @@ impl MilitaryState {
             battles: BTreeMap::new(),
             next_div_id: 1,
             control_revision: 1,
+            last_supply_rev: 0,
+            last_supply_flags: BTreeMap::new(),
         };
         state.recompute_dockyards();
 
@@ -639,7 +644,14 @@ impl MilitaryState {
             self.control_revision = self.control_revision.saturating_add(1);
         }
 
-        // Refresh every division's cached supply status.
+        // Refresh every division's cached supply status and cache supply flags/revision.
+        let mut supply_flags: BTreeMap<String, bool> = BTreeMap::new();
+        for (tag, ce) in &economy.countries {
+            supply_flags.insert(tag.clone(), ce.stockpile.supplies > SimFixed::ZERO);
+        }
+        self.last_supply_rev = self.control_revision;
+        self.last_supply_flags = supply_flags;
+
         let sea_control_cache: BTreeMap<String, bool> = self
             .divisions
             .values()
@@ -647,10 +659,7 @@ impl MilitaryState {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .map(|tag| {
-                let has_sup = economy
-                    .countries
-                    .get(&tag)
-                    .is_some_and(|c| c.stockpile.supplies > SimFixed::ZERO);
+                let has_sup = self.last_supply_flags.get(&tag).copied().unwrap_or(false);
                 (tag.clone(), has_sup && self.has_sea_control(&tag))
             })
             .collect();
@@ -700,7 +709,7 @@ impl MilitaryState {
         let mut need_supply_recompute = false;
         let mut need_dockyard_recompute = false;
 
-        // 2. Daily upkeep, supply recalculation, and out-of-supply attrition at 00:00.
+        // 2. Daily upkeep, dirty-checked supply recalculation, and out-of-supply attrition at 00:00.
         if clock.date.hour == 0 {
             let mut sup_cost: BTreeMap<String, SimFixed> = BTreeMap::new();
             let mut oil_cost: BTreeMap<String, SimFixed> = BTreeMap::new();
@@ -723,7 +732,15 @@ impl MilitaryState {
                 }
             }
 
-            self.recompute_supply(graph, economy);
+            let supply_dirty = self.last_supply_rev != self.control_revision
+                || economy.countries.len() != self.last_supply_flags.len()
+                || economy.countries.iter().any(|(tag, ce)| {
+                    self.last_supply_flags.get(tag).copied()
+                        != Some(ce.stockpile.supplies > SimFixed::ZERO)
+                });
+            if supply_dirty {
+                self.recompute_supply(graph, economy);
+            }
 
             let attr = SimFixed::from_num(cfg.out_of_supply_attrition_tenths) / 10;
             let mut destroyed = Vec::new();
@@ -882,13 +899,25 @@ impl MilitaryState {
                     })
                     .unwrap_or(SimFixed::ZERO);
 
+                let embarked = next_kind == ProvinceKind::Sea;
+                let has_sup = self
+                    .last_supply_flags
+                    .get(&div_snap.owner_tag)
+                    .copied()
+                    .unwrap_or(true);
+                let now_in_supply = if embarked {
+                    has_sup && self.has_sea_control(&div_snap.owner_tag)
+                } else {
+                    self.supplied_provinces.contains(&next_pid)
+                };
                 if let Some(div) = self.divisions.get_mut(&div_id) {
                     div.province_id = next_pid;
                     div.path.remove(0);
                     div.move_progress_hours = SimFixed::ZERO;
                     div.move_required_hours = next_step_req;
                     div.entrenchment = SimFixed::ZERO;
-                    div.is_embarked = next_kind == ProvinceKind::Sea;
+                    div.is_embarked = embarked;
+                    div.in_supply = now_in_supply;
                 }
 
                 if is_enemy_land {

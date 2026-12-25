@@ -18,8 +18,8 @@ use hoc_sim::{DiplomacyState, EconomyState, MilitaryState, SimFixed};
 use serde::Deserialize;
 
 use crate::{
-    DipConfigFallback, EconConfigFallback, EvConfigFallback, MilConfigFallback, SimResource,
-    TechConfigFallback, UiState,
+    AiConfigFallback, DipConfigFallback, EconConfigFallback, EvConfigFallback, MilConfigFallback,
+    SimResource, TechConfigFallback, UiState,
 };
 
 /// Embedded shader handle so `hoc_client.exe` works standalone without `assets/shaders/`.
@@ -229,6 +229,7 @@ pub fn initialize_map_when_ready(
     dip_cfg: Res<DipConfigFallback>,
     ev_cfg: Res<EvConfigFallback>,
     tech_cfg: Res<TechConfigFallback>,
+    ai_cfg: Res<AiConfigFallback>,
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<WorldMapMaterial>>,
@@ -324,10 +325,11 @@ pub fn initialize_map_when_ready(
     id_image.sampler = ImageSampler::nearest();
     let id_handle = images.add(id_image);
 
-    // Initialize deterministic graph + economy + military + Stage 5 systems in the headless simulation.
+    // Initialize deterministic graph + economy + military + Stage 5/6 systems in the headless simulation.
     sim.0.initialize_world(&data, &econ_cfg.0, &mil_cfg.0);
     sim.0
         .initialize_stage5(&data, &dip_cfg.0, &ev_cfg.0, &tech_cfg.0);
+    sim.0.initialize_ai(&ai_cfg.0);
 
     let lut_width = 256u32;
     let lut_height = 64u32;

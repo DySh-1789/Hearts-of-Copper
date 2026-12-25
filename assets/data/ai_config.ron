@@ -1,0 +1,19 @@
+(
+    eval_interval_days: 3,
+    max_queue_len: 3,
+    min_attack_power_ratio_pct: 115,
+    peacetime_supply_target: 800,
+    consumer_buffer_pct: 2,
+    weight_factory: 72,
+    weight_infantry: 85,
+    weight_motorized: 62,
+    weight_armor: 68,
+    weight_mech_inf: 74,
+    weight_heavy_armor: 70,
+    branch_weights: {
+        Infantry: 90,
+        Armor: 82,
+        Industry: 95,
+        Doctrine: 86,
+    },
+)

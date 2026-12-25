@@ -1,5 +1,6 @@
 #![deny(clippy::float_arithmetic)]
 
+pub mod ai;
 pub mod clock;
 pub mod diplomacy;
 pub mod economy;
@@ -11,6 +12,7 @@ pub mod save;
 pub mod tech;
 
 use bevy_ecs::prelude::*;
+use hoc_data::ai::AiConfig;
 use hoc_data::config::GameConfig;
 use hoc_data::diplomacy::DiplomacyConfig;
 use hoc_data::economy::EconomyConfig;
@@ -20,6 +22,7 @@ use hoc_data::military::MilitaryConfig;
 use hoc_data::tech::TechConfig;
 use serde::{Deserialize, Serialize};
 
+pub use ai::AiState;
 pub use clock::{GameDate, GameSpeed, SimClock};
 pub use diplomacy::{DiplomacyState, FactionState};
 pub use economy::{
@@ -70,6 +73,7 @@ impl SimWorld {
         world.insert_resource(DiplomacyState::default());
         world.insert_resource(EventsState::default());
         world.insert_resource(TechState::default());
+        world.insert_resource(AiState::default());
         world.insert_resource(SimPlayerTag::default());
 
         let mut schedule = Schedule::default();
@@ -116,6 +120,11 @@ impl SimWorld {
         self.world.insert_resource(diplomacy);
         self.world.insert_resource(events);
         self.world.insert_resource(tech);
+    }
+
+    /// Initializes Stage 6 deterministic utility AI state from RON weights.
+    pub fn initialize_ai(&mut self, ai_cfg: &AiConfig) {
+        self.world.insert_resource(AiState::initialize(ai_cfg));
     }
 
     /// Advances the simulation by exactly one hour tick.
@@ -188,6 +197,14 @@ impl SimWorld {
 
     pub fn tech_mut(&mut self) -> Mut<'_, TechState> {
         self.world.resource_mut::<TechState>()
+    }
+
+    pub fn ai(&self) -> &AiState {
+        self.world.resource::<AiState>()
+    }
+
+    pub fn ai_mut(&mut self) -> Mut<'_, AiState> {
+        self.world.resource_mut::<AiState>()
     }
 
     /// Executes an event option for `event_id` with full mutable access to world resources.
@@ -305,6 +322,7 @@ impl SimWorld {
             diplomacy: self.world.resource::<DiplomacyState>().clone(),
             events: self.world.resource::<EventsState>().clone(),
             tech: self.world.resource::<TechState>().clone(),
+            ai: self.world.resource::<AiState>().clone(),
         }
     }
 
@@ -316,10 +334,11 @@ impl SimWorld {
         self.world.insert_resource(save.diplomacy);
         self.world.insert_resource(save.events);
         self.world.insert_resource(save.tech);
+        self.world.insert_resource(save.ai);
     }
 }
 
-/// Fixed-order daily ECS system advancing tech research, checking capitulations, and firing events.
+/// Fixed-order daily ECS system advancing tech research, capitulations, events, and utility AI.
 #[allow(clippy::too_many_arguments)]
 fn stage5_daily_system(
     clock: Res<SimClock>,
@@ -330,10 +349,12 @@ fn stage5_daily_system(
     mut diplomacy: ResMut<DiplomacyState>,
     mut events: ResMut<EventsState>,
     mut tech: ResMut<TechState>,
+    mut ai: ResMut<AiState>,
 ) {
     if clock.date.hour != 0 {
         return;
     }
+    let day_index = economy.days_simulated;
     tech.step_day(&economy);
     diplomacy.check_capitulations(&mut military, &mut economy, &graph);
     events.evaluate_daily(
@@ -342,6 +363,15 @@ fn stage5_daily_system(
         &mut diplomacy,
         &mut military,
         &mut economy,
+        &mut tech,
+        &graph,
+    );
+    ai.evaluate_day(
+        day_index,
+        &player_tag.0,
+        &mut economy,
+        &mut military,
+        &diplomacy,
         &mut tech,
         &graph,
     );
@@ -513,5 +543,120 @@ mod tests {
         }
         sim.step_hours(24);
         assert!(sim.diplomacy().capitulated.contains("AUS"));
+    }
+
+    fn load_ai_config() -> AiConfig {
+        AiConfig::from_ron_str(include_str!("../../../assets/data/ai_config.ron"))
+            .expect("valid ai_config.ron")
+    }
+
+    #[test]
+    fn utility_ai_manages_economy_production_and_research() {
+        let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
+        let aicfg = load_ai_config();
+        let mut sim = SimWorld::new(&gcfg, 1936);
+        sim.initialize_world(&map, &ecfg, &mcfg);
+        sim.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+        sim.initialize_ai(&aicfg);
+        sim.set_player_tag("USA");
+
+        sim.step_hours(24 * 10);
+
+        assert!(
+            sim.ai().decisions_made > 0,
+            "utility AI should make decisions across active countries"
+        );
+        for major in ["GER", "SOV"] {
+            let queue_len = sim
+                .economy()
+                .countries
+                .get(major)
+                .map(|c| c.queue.len())
+                .unwrap_or(0);
+            let slots_len = sim
+                .tech()
+                .countries
+                .get(major)
+                .map(|c| c.slots.len())
+                .unwrap_or(0);
+            assert!(queue_len >= 1, "{major} AI should queue production items");
+            assert!(slots_len >= 1, "{major} AI should start research slots");
+        }
+
+        // Player nation must remain untouched by the AI.
+        let usa_queue = sim
+            .economy()
+            .countries
+            .get("USA")
+            .map(|c| c.queue.len())
+            .unwrap_or(0);
+        let usa_slots = sim
+            .tech()
+            .countries
+            .get("USA")
+            .map(|c| c.slots.len())
+            .unwrap_or(0);
+        assert_eq!(usa_queue, 0, "AI must not queue production for player USA");
+        assert_eq!(usa_slots, 0, "AI must not start research for player USA");
+    }
+
+    #[test]
+    fn utility_ai_captures_undefended_frontline_and_is_deterministic() {
+        let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
+        let aicfg = load_ai_config();
+
+        let run_once = || {
+            let mut sim = SimWorld::new(&gcfg, 2026);
+            sim.initialize_world(&map, &ecfg, &mcfg);
+            sim.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+            sim.initialize_ai(&aicfg);
+            sim.set_player_tag("USA");
+            assert!(sim.declare_war_with_allies("GER", "POL"));
+            // Remove Polish divisions so the AI faces undefended frontline provinces.
+            let pol_divs: Vec<u64> = sim
+                .military()
+                .divisions
+                .iter()
+                .filter(|(_, d)| d.owner_tag == "POL")
+                .map(|(&id, _)| id)
+                .collect();
+            for id in pol_divs {
+                sim.military_mut().divisions.remove(&id);
+            }
+            let initial_pol_provs = sim
+                .military()
+                .controllers
+                .values()
+                .filter(|c| c.as_str() == "POL")
+                .count();
+            sim.step_hours(24 * 10);
+            let final_pol_provs = sim
+                .military()
+                .controllers
+                .values()
+                .filter(|c| c.as_str() == "POL")
+                .count();
+            (
+                initial_pol_provs,
+                final_pol_provs,
+                sim.ai().decisions_made,
+                sim.military().controllers.clone(),
+            )
+        };
+
+        let (init_a, final_a, dec_a, ctrl_a) = run_once();
+        let (init_b, final_b, dec_b, ctrl_b) = run_once();
+
+        assert_eq!(init_a, init_b);
+        assert_eq!(final_a, final_b);
+        assert_eq!(dec_a, dec_b);
+        assert_eq!(
+            ctrl_a, ctrl_b,
+            "AI wartime map state must be strictly deterministic"
+        );
+        assert!(
+            final_a < init_a,
+            "GER AI should capture at least one undefended POL province (before={init_a}, after={final_a})"
+        );
     }
 }

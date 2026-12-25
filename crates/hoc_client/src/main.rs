@@ -10,6 +10,7 @@ use bevy::sprite_render::Material2dPlugin;
 use bevy_common_assets::ron::RonAssetPlugin;
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 use bevy_inspector_egui::quick::WorldInspectorPlugin;
+use hoc_data::ai::AiConfig;
 use hoc_data::config::GameConfig;
 use hoc_data::diplomacy::DiplomacyConfig;
 use hoc_data::economy::EconomyConfig;
@@ -52,6 +53,11 @@ pub struct EventsConfigAsset(pub EventsConfig);
 #[serde(transparent)]
 pub struct TechConfigAsset(pub TechConfig);
 
+/// Bevy asset wrapper for `assets/data/ai_config.ron`.
+#[derive(Asset, TypePath, Debug, Clone, Deserialize)]
+#[serde(transparent)]
+pub struct AiConfigAsset(pub AiConfig);
+
 #[derive(Resource)]
 pub struct ConfigHandle(pub Handle<GameConfigAsset>);
 
@@ -69,6 +75,9 @@ pub struct EvConfigFallback(pub EventsConfig);
 
 #[derive(Resource)]
 pub struct TechConfigFallback(pub TechConfig);
+
+#[derive(Resource)]
+pub struct AiConfigFallback(pub AiConfig);
 
 #[derive(Resource)]
 pub struct SimResource(pub SimWorld);
@@ -156,6 +165,8 @@ fn main() {
     let default_tech =
         TechConfig::from_ron_str(include_str!("../../../assets/data/tech_config.ron"))
             .expect("default tech_config.ron must be valid");
+    let default_ai = AiConfig::from_ron_str(include_str!("../../../assets/data/ai_config.ron"))
+        .expect("default ai_config.ron must be valid");
     let sim = SimWorld::new(&default_cfg, 1936);
 
     let mut app = App::new();
@@ -175,6 +186,7 @@ fn main() {
             RonAssetPlugin::<DiplomacyConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<EventsConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<TechConfigAsset>::new(&["ron"]),
+            RonAssetPlugin::<AiConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<WorldMapAsset>::new(&["ron"]),
             Material2dPlugin::<WorldMapMaterial>::default(),
             EguiPlugin::default(),
@@ -189,6 +201,7 @@ fn main() {
         .insert_resource(DipConfigFallback(default_dip))
         .insert_resource(EvConfigFallback(default_ev))
         .insert_resource(TechConfigFallback(default_tech))
+        .insert_resource(AiConfigFallback(default_ai))
         .insert_resource(SimResource(sim))
         .add_systems(Startup, (setup_system, map::load_map_assets))
         .add_systems(

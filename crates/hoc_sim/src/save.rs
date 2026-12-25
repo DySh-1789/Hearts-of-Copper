@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::ai::AiState;
 use crate::diplomacy::DiplomacyState;
 use crate::economy::EconomyState;
 use crate::events::EventsState;
@@ -9,7 +10,7 @@ use crate::tech::TechState;
 use crate::{SimClock, SimRng};
 
 /// Current binary save format version.
-pub const SAVE_FORMAT_VERSION: u32 = 4;
+pub const SAVE_FORMAT_VERSION: u32 = 5;
 
 /// Serializable snapshot of the deterministic simulation state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +23,7 @@ pub struct SaveGame {
     pub diplomacy: DiplomacyState,
     pub events: EventsState,
     pub tech: TechState,
+    pub ai: AiState,
 }
 
 #[derive(Debug, Error)]
@@ -81,6 +83,7 @@ mod tests {
             diplomacy: DiplomacyState::default(),
             events: EventsState::default(),
             tech: TechState::default(),
+            ai: AiState::default(),
         };
         let bytes = encode_save(&save).expect("encode must succeed");
         let mut loaded = decode_save(&bytes).expect("decode must succeed");
