@@ -327,6 +327,7 @@ pub fn initialize_map_when_ready(
     sim.0.initialize_command(&data, &cfgs.generals);
     sim.0.initialize_templates(&data, &cfgs.templates);
     sim.0.initialize_decisions(&cfgs.decisions);
+    sim.0.initialize_air(&cfgs.air);
 
     let lut_width = 256u32;
     let lut_height = 64u32;

@@ -741,6 +741,7 @@ impl MilitaryState {
             None,
             active_battle_divs,
             None,
+            None,
         );
     }
 
@@ -757,6 +758,7 @@ impl MilitaryState {
         templates: Option<&crate::templates::TemplateState>,
         active_battle_divs: &mut BTreeSet<u64>,
         mut stats: Option<&mut crate::stats::CampaignStats>,
+        air: Option<&crate::air::AirState>,
     ) {
         let Some(cfg) = self.config.clone() else {
             return;
@@ -1048,6 +1050,7 @@ impl MilitaryState {
                 fort_level,
                 active_battle_divs,
                 stats.as_deref_mut(),
+                air,
             );
             if captured {
                 need_supply_recompute = true;
@@ -1094,6 +1097,7 @@ impl MilitaryState {
         fort_level: u8,
         active_battle_divs: &mut BTreeSet<u64>,
         mut stats: Option<&mut crate::stats::CampaignStats>,
+        air: Option<&crate::air::AirState>,
     ) -> (bool, bool) {
         let Some(mut battle) = self.battles.remove(&pid) else {
             return (false, false);
@@ -1176,10 +1180,14 @@ impl MilitaryState {
                 let tm = tech_mods.get(&d.owner_tag).copied().unwrap_or_default();
                 let cb = cmd_bonuses.get(&id).copied().unwrap_or_default();
                 let mut power = blended * str_ratio * SimFixed::from_num(tmod.attack_pct) / 100;
+                let air_bonus = air
+                    .map(|a| a.ground_support_bonus_pct(pid, &d.owner_tag))
+                    .unwrap_or(0);
                 let atk_bonus_pct = 100u32
                     + u32::from(tm.attack_bonus_pct)
                     + u32::from(cb.attack_pct)
-                    + u32::from(cb.planning_pct);
+                    + u32::from(cb.planning_pct)
+                    + u32::from(air_bonus);
                 power = power * SimFixed::from_num(atk_bonus_pct) / 100;
                 if fort_level > 0 {
                     power = power * SimFixed::from_num(fort_mult) / 100;
@@ -1397,6 +1405,7 @@ pub fn hourly_military_system(
     graph: Res<ProvinceGraph>,
     diplomacy: Res<crate::diplomacy::DiplomacyState>,
     tech: Res<crate::tech::TechState>,
+    air: Res<crate::air::AirState>,
     mut command: ResMut<crate::command::CommandState>,
     mut templates: ResMut<crate::templates::TemplateState>,
     mut stats: ResMut<crate::stats::CampaignStats>,
@@ -1418,6 +1427,7 @@ pub fn hourly_military_system(
         Some(&templates),
         &mut active_battle_divs,
         Some(&mut stats),
+        Some(&air),
     );
     command.award_battle_xp(&active_battle_divs, 2);
     if !active_battle_divs.is_empty() {

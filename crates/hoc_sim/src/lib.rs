@@ -1,6 +1,7 @@
 #![deny(clippy::float_arithmetic)]
 
 pub mod ai;
+pub mod air;
 pub mod clock;
 pub mod command;
 pub mod decisions;
@@ -17,6 +18,7 @@ pub mod templates;
 
 use bevy_ecs::prelude::*;
 use hoc_data::ai::AiConfig;
+use hoc_data::air::AirConfig;
 use hoc_data::config::GameConfig;
 use hoc_data::decisions::DecisionsConfig;
 use hoc_data::diplomacy::DiplomacyConfig;
@@ -30,6 +32,7 @@ use hoc_data::templates::TemplatesConfig;
 use serde::{Deserialize, Serialize};
 
 pub use ai::AiState;
+pub use air::{AirMission, AirState, AirWing};
 pub use clock::{GameDate, GameSpeed, SimClock};
 pub use command::{
     ArmyState, CommandState, DivisionCommandBonus, GeneralState, MAX_ARMY_DIVISIONS,
@@ -96,6 +99,7 @@ impl SimWorld {
         world.insert_resource(TemplateState::default());
         world.insert_resource(DecisionsState::default());
         world.insert_resource(CampaignStats::default());
+        world.insert_resource(AirState::default());
         world.insert_resource(SimPlayerTag::default());
 
         let mut schedule = Schedule::default();
@@ -169,6 +173,12 @@ impl SimWorld {
     pub fn initialize_decisions(&mut self, decisions_cfg: &DecisionsConfig) {
         self.world
             .insert_resource(DecisionsState::initialize(decisions_cfg));
+    }
+
+    /// Initializes Stage 11 aviation wings and AA combat integration.
+    pub fn initialize_air(&mut self, air_cfg: &AirConfig) {
+        let air = AirState::initialize_from_map(air_cfg, self.world.resource::<MilitaryState>());
+        self.world.insert_resource(air);
     }
 
     /// Advances the simulation by exactly one hour tick.
@@ -281,6 +291,14 @@ impl SimWorld {
 
     pub fn stats_mut(&mut self) -> Mut<'_, CampaignStats> {
         self.world.resource_mut::<CampaignStats>()
+    }
+
+    pub fn air(&self) -> &AirState {
+        self.world.resource::<AirState>()
+    }
+
+    pub fn air_mut(&mut self) -> Mut<'_, AirState> {
+        self.world.resource_mut::<AirState>()
     }
 
     /// Executes an event option for `event_id` with full mutable access to world resources.
@@ -456,6 +474,7 @@ impl SimWorld {
             templates: self.world.resource::<TemplateState>().clone(),
             decisions: self.world.resource::<DecisionsState>().clone(),
             stats: self.world.resource::<CampaignStats>().clone(),
+            air: self.world.resource::<AirState>().clone(),
         }
     }
 
@@ -472,10 +491,11 @@ impl SimWorld {
         self.world.insert_resource(save.templates);
         self.world.insert_resource(save.decisions);
         self.world.insert_resource(save.stats);
+        self.world.insert_resource(save.air);
     }
 }
 
-/// Fixed-order daily ECS system advancing tech, capitulations, events, frontlines, victory, and AI.
+/// Fixed-order daily ECS system advancing tech, capitulations, events, frontlines, air, victory, and AI.
 #[allow(clippy::too_many_arguments)]
 fn stage5_daily_system(
     clock: Res<SimClock>,
@@ -490,6 +510,7 @@ fn stage5_daily_system(
     mut command: ResMut<CommandState>,
     mut templates: ResMut<TemplateState>,
     mut stats: ResMut<CampaignStats>,
+    mut air: ResMut<AirState>,
 ) {
     if clock.date.hour != 0 {
         return;
@@ -510,6 +531,10 @@ fn stage5_daily_system(
     );
     let tech_mods = tech.all_modifiers();
     command.step_daily(&mut military, &diplomacy, &graph, &tech_mods);
+    if ai.enabled {
+        air.assign_ai_missions(&player_tag.0, &military);
+    }
+    air.step_daily(&mut economy, &military);
     ai.evaluate_day_full(
         day_index,
         &player_tag.0,
@@ -821,6 +846,11 @@ mod tests {
             .expect("valid decisions_config.ron")
     }
 
+    fn load_air_config() -> AirConfig {
+        AirConfig::from_ron_str(include_str!("../../../assets/data/air_config.ron"))
+            .expect("valid air_config.ron")
+    }
+
     #[test]
     fn full_world_save_load_preserves_determinism() {
         let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
@@ -828,6 +858,7 @@ mod tests {
         let gencfg = load_generals_config();
         let tmplcfg = load_templates_config();
         let deccfg = load_decisions_config();
+        let aircfg = load_air_config();
 
         let mut sim_orig = SimWorld::new(&gcfg, 7777);
         sim_orig.initialize_world(&map, &ecfg, &mcfg);
@@ -836,11 +867,12 @@ mod tests {
         sim_orig.initialize_command(&map, &gencfg);
         sim_orig.initialize_templates(&map, &tmplcfg);
         sim_orig.initialize_decisions(&deccfg);
+        sim_orig.initialize_air(&aircfg);
         sim_orig.set_player_tag("USA");
         assert!(sim_orig.declare_war_with_allies("GER", "POL"));
         sim_orig.step_hours(24 * 10);
 
-        // Save mid-war with AI, economy, research, events, supply, command, templates, decisions, and stats active.
+        // Save mid-war with AI, economy, research, events, supply, command, templates, decisions, stats, and air active.
         let bytes = encode_save(&sim_orig.to_save()).expect("encode full world save");
         let loaded_save = decode_save(&bytes).expect("decode full world save");
 
@@ -851,6 +883,7 @@ mod tests {
         sim_loaded.initialize_command(&map, &gencfg);
         sim_loaded.initialize_templates(&map, &tmplcfg);
         sim_loaded.initialize_decisions(&deccfg);
+        sim_loaded.initialize_air(&aircfg);
         sim_loaded.set_player_tag("USA");
         sim_loaded.load_save(loaded_save);
 
@@ -879,6 +912,7 @@ mod tests {
         assert_eq!(sim_orig.templates(), sim_loaded.templates());
         assert_eq!(sim_orig.decisions(), sim_loaded.decisions());
         assert_eq!(sim_orig.stats(), sim_loaded.stats());
+        assert_eq!(sim_orig.air(), sim_loaded.air());
     }
 
     #[test]
@@ -1187,5 +1221,37 @@ mod tests {
             Some("faction_victory")
         );
         assert!(sim.stats().peak_ic.get("USA").copied().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn air_superiority_cas_and_aa_bombing() {
+        let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
+        let aircfg = load_air_config();
+        let mut sim = SimWorld::new(&gcfg, 1941);
+        sim.initialize_world(&map, &ecfg, &mcfg);
+        sim.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+        sim.initialize_air(&aircfg);
+
+        assert!(sim.air().wings_for_country("GER") >= 7);
+        assert!(sim.air().wings_for_country("ENG") >= 5);
+        assert!(sim.declare_war_with_allies("GER", "ENG"));
+
+        let london = sim.military().capitals["ENG"];
+        let ger_strat =
+            sim.air_mut()
+                .spawn_wing("GER", hoc_data::air::AirWingKind::StrategicBomber, london);
+        sim.air_mut()
+            .set_mission(ger_strat, AirMission::StrategicBombing, Some(london));
+        let ger_cas = sim
+            .air_mut()
+            .spawn_wing("GER", hoc_data::air::AirWingKind::Cas, london);
+        sim.air_mut()
+            .set_mission(ger_cas, AirMission::GroundSupport, Some(london));
+        assert!(sim.air().ground_support_bonus_pct(london, "GER") >= 10);
+
+        let before_hits = sim.air().total_bombing_hits;
+        sim.step_hours(24 * 3);
+        assert!(sim.air().total_bombing_hits > before_hits);
+        assert!(sim.air().superiority.contains_key(&london));
     }
 }

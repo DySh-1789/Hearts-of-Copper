@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod air;
 pub mod config;
 pub mod decisions;
 pub mod diplomacy;

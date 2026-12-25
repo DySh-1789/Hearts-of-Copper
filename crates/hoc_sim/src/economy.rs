@@ -123,6 +123,7 @@ pub struct ProvinceEcon {
     pub infra_level: u8,
     pub fort_level: u8,
     pub port_level: u8,
+    pub aa_level: u8,
     pub deposits: Stockpile,
 }
 
@@ -235,6 +236,8 @@ pub struct EconomyState {
     pub days_simulated: u64,
     /// Completed unit production items `(owner_tag, unit_type_id, target_province)` awaiting spawn.
     pub pending_spawns: Vec<(String, String, Option<u32>)>,
+    /// Completed air wing items `(owner_tag, item_id, target_province)` awaiting deployment.
+    pub pending_air_spawns: Vec<(String, String, Option<u32>)>,
     /// Set when a naval port finishes so military dockyard totals recompute cleanly.
     pub pending_port_recompute: bool,
 }
@@ -275,6 +278,7 @@ impl EconomyState {
                 1
             };
             let fort_level = if prov.is_capital && is_major { 1 } else { 0 };
+            let aa_level = if prov.is_capital && is_major { 1 } else { 0 };
             let port_level = if prov.is_coastal {
                 if is_major && (prov.is_capital || prov.victory_points >= 5) {
                     2
@@ -298,6 +302,7 @@ impl EconomyState {
                     infra_level,
                     fort_level,
                     port_level,
+                    aa_level,
                     deposits,
                 },
             );
@@ -385,6 +390,7 @@ impl EconomyState {
             next_trade_id: 1,
             days_simulated: 0,
             pending_spawns: Vec::new(),
+            pending_air_spawns: Vec::new(),
             pending_port_recompute: false,
         }
     }
@@ -648,6 +654,9 @@ impl EconomyState {
                         if let Some(pid) = done.target_province {
                             building_upgrades.push((pid, BuildingKind::Factory));
                         }
+                    } else if hoc_data::air::AirWingKind::from_production_item(&item_id).is_some() {
+                        self.pending_air_spawns
+                            .push((tag.clone(), item_id, done.target_province));
                     } else {
                         spawned_units.push((tag.clone(), item_id, done.target_province));
                     }
@@ -687,6 +696,12 @@ impl EconomyState {
                             .saturating_add(1)
                             .min(BuildingKind::Port.max_level());
                         self.pending_port_recompute = true;
+                    }
+                    BuildingKind::AntiAir => {
+                        prov.aa_level = prov
+                            .aa_level
+                            .saturating_add(1)
+                            .min(BuildingKind::AntiAir.max_level());
                     }
                 }
             }

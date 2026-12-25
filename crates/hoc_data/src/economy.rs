@@ -29,6 +29,7 @@ pub enum BuildingKind {
     Infrastructure,
     LandFort,
     Port,
+    AntiAir,
 }
 
 impl BuildingKind {
@@ -38,6 +39,7 @@ impl BuildingKind {
             BuildingKind::Infrastructure => 5,
             BuildingKind::LandFort => 5,
             BuildingKind::Port => 3,
+            BuildingKind::AntiAir => 5,
         }
     }
 
@@ -47,6 +49,7 @@ impl BuildingKind {
             BuildingKind::Infrastructure => "bldg-infra",
             BuildingKind::LandFort => "bldg-fort",
             BuildingKind::Port => "bldg-port",
+            BuildingKind::AntiAir => "bldg-aa",
         }
     }
 }

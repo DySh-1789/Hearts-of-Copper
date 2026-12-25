@@ -87,6 +87,42 @@
             adds_province_ic: 0,
             adds_building: Some(Port),
         ),
+        (
+            id: "anti_air",
+            name_key: "bldg-aa",
+            cost_ic_days: 500,
+            manpower_thousands: 0,
+            adds_province_ic: 0,
+            adds_building: Some(AntiAir),
+        ),
+        (
+            id: "fighter_wing",
+            name_key: "air-kind-fighter",
+            cost_ic_days: 650,
+            manpower_thousands: 2,
+            adds_province_ic: 0,
+        ),
+        (
+            id: "cas_wing",
+            name_key: "air-kind-cas",
+            cost_ic_days: 720,
+            manpower_thousands: 2,
+            adds_province_ic: 0,
+        ),
+        (
+            id: "tac_bomber_wing",
+            name_key: "air-kind-tac",
+            cost_ic_days: 900,
+            manpower_thousands: 3,
+            adds_province_ic: 0,
+        ),
+        (
+            id: "strat_bomber_wing",
+            name_key: "air-kind-strat",
+            cost_ic_days: 1250,
+            manpower_thousands: 4,
+            adds_province_ic: 0,
+        ),
     ],
     country_profiles: {
         "GER": (

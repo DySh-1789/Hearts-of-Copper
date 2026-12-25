@@ -12,6 +12,7 @@ use bevy_common_assets::ron::RonAssetPlugin;
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 use bevy_inspector_egui::quick::WorldInspectorPlugin;
 use hoc_data::ai::AiConfig;
+use hoc_data::air::AirConfig;
 use hoc_data::config::GameConfig;
 use hoc_data::decisions::DecisionsConfig;
 use hoc_data::diplomacy::DiplomacyConfig;
@@ -102,6 +103,11 @@ pub struct TemplatesConfigAsset(pub TemplatesConfig);
 #[serde(transparent)]
 pub struct DecisionsConfigAsset(pub DecisionsConfig);
 
+/// Bevy asset wrapper for `assets/data/air_config.ron`.
+#[derive(Asset, TypePath, Debug, Clone, Deserialize)]
+#[serde(transparent)]
+pub struct AirConfigAsset(pub AirConfig);
+
 #[derive(Resource)]
 pub struct ConfigHandle(pub Handle<GameConfigAsset>);
 
@@ -117,6 +123,7 @@ pub struct GameConfigsFallback {
     pub generals: GeneralsConfig,
     pub templates: TemplatesConfig,
     pub decisions: DecisionsConfig,
+    pub air: AirConfig,
 }
 
 #[derive(Resource)]
@@ -125,7 +132,7 @@ pub struct SimResource(pub SimWorld);
 #[derive(Resource, Default)]
 pub struct InspectorOpen(pub bool);
 
-/// Interactive UI panel toggles and draft form values across Stages 3-10.
+/// Interactive UI panel toggles and draft form values across Stages 3-11.
 #[derive(Resource)]
 pub struct UiState {
     pub player_tag: String,
@@ -135,6 +142,7 @@ pub struct UiState {
     pub show_trade: bool,
     pub show_army: bool,
     pub show_designer: bool,
+    pub show_air: bool,
     pub show_decisions: bool,
     pub show_dip: bool,
     pub show_tech: bool,
@@ -175,6 +183,7 @@ impl Default for UiState {
             show_trade: false,
             show_army: false,
             show_designer: false,
+            show_air: false,
             show_decisions: false,
             show_dip: false,
             show_tech: false,
@@ -367,6 +376,8 @@ fn main() {
     let default_decisions =
         DecisionsConfig::from_ron_str(include_str!("../../../assets/data/decisions_config.ron"))
             .expect("default decisions_config.ron must be valid");
+    let default_air = AirConfig::from_ron_str(include_str!("../../../assets/data/air_config.ron"))
+        .expect("default air_config.ron must be valid");
     let sim = SimWorld::new(&default_cfg, 1936);
 
     let mut app = App::new();
@@ -380,6 +391,11 @@ fn main() {
                 }),
                 ..default()
             }),
+            Material2dPlugin::<WorldMapMaterial>::default(),
+            EguiPlugin::default(),
+            WorldInspectorPlugin::new().run_if(inspector_is_open),
+        ))
+        .add_plugins((
             RonAssetPlugin::<GameConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<EconomyConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<MilitaryConfigAsset>::new(&["ron"]),
@@ -390,10 +406,8 @@ fn main() {
             RonAssetPlugin::<GeneralsConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<TemplatesConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<DecisionsConfigAsset>::new(&["ron"]),
+            RonAssetPlugin::<AirConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<WorldMapAsset>::new(&["ron"]),
-            Material2dPlugin::<WorldMapMaterial>::default(),
-            EguiPlugin::default(),
-            WorldInspectorPlugin::new().run_if(inspector_is_open),
         ))
         .init_resource::<AppScreen>()
         .init_resource::<LocResource>()
@@ -411,6 +425,7 @@ fn main() {
             generals: default_gen,
             templates: default_tmpl,
             decisions: default_decisions,
+            air: default_air,
         })
         .insert_resource(SimResource(sim))
         .add_systems(
@@ -597,6 +612,8 @@ fn utility_hotkeys_system(
             ui_state.show_tech = false;
         } else if ui_state.show_dip {
             ui_state.show_dip = false;
+        } else if ui_state.show_air {
+            ui_state.show_air = false;
         } else if ui_state.show_designer {
             ui_state.show_designer = false;
         } else if ui_state.show_army {

@@ -271,6 +271,13 @@ impl AiState {
                             12
                         }
                     }
+                    hoc_data::economy::BuildingKind::AntiAir => {
+                        if at_war && base_ic >= 20 {
+                            46
+                        } else {
+                            14
+                        }
+                    }
                 }
             } else {
                 let army_urgency = if at_war {
@@ -308,6 +315,34 @@ impl AiState {
                             cfg.weight_heavy_armor
                         } else {
                             5
+                        }
+                    }
+                    "fighter_wing" => {
+                        if base_ic >= 22 && oil >= 100 {
+                            38
+                        } else {
+                            6
+                        }
+                    }
+                    "cas_wing" => {
+                        if at_war && base_ic >= 24 && oil >= 120 {
+                            34
+                        } else {
+                            4
+                        }
+                    }
+                    "tac_bomber_wing" => {
+                        if at_war && base_ic >= 28 && oil >= 140 {
+                            28
+                        } else {
+                            4
+                        }
+                    }
+                    "strat_bomber_wing" => {
+                        if at_war && base_ic >= 45 && oil >= 200 {
+                            22
+                        } else {
+                            2
                         }
                     }
                     _ => 40,

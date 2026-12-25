@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::ai::AiState;
+use crate::air::AirState;
 use crate::command::CommandState;
 use crate::decisions::DecisionsState;
 use crate::diplomacy::DiplomacyState;
@@ -18,7 +19,7 @@ use crate::templates::TemplateState;
 use crate::{SimClock, SimRng};
 
 /// Current binary save format version.
-pub const SAVE_FORMAT_VERSION: u32 = 8;
+pub const SAVE_FORMAT_VERSION: u32 = 9;
 
 /// File extension used for compressed `Hearts of Copper` save games.
 pub const SAVE_FILE_EXT: &str = "hoc";
@@ -48,6 +49,7 @@ pub struct SaveGame {
     pub templates: TemplateState,
     pub decisions: DecisionsState,
     pub stats: CampaignStats,
+    pub air: AirState,
 }
 
 #[derive(Debug, Error)]
@@ -203,6 +205,7 @@ mod tests {
             templates: TemplateState::default(),
             decisions: DecisionsState::default(),
             stats: CampaignStats::default(),
+            air: AirState::default(),
         };
         (clock, rng, save)
     }

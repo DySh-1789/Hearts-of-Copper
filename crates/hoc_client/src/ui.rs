@@ -257,6 +257,16 @@ pub fn draw_hud_system(
                         ui.toggle_value(&mut ui_state.show_trade, loc.0.t("hud-panel-trade"));
                         ui.toggle_value(&mut ui_state.show_army, loc.0.t("hud-panel-army"));
                         ui.toggle_value(&mut ui_state.show_designer, loc.0.t("hud-panel-designer"));
+                        let wing_cnt = sim.0.air().wings_for_country(&ui_state.player_tag);
+                        if ui
+                            .toggle_value(
+                                &mut ui_state.show_air,
+                                format!("{} ({wing_cnt})", loc.0.t("hud-panel-air")),
+                            )
+                            .clicked()
+                        {
+                            sfx.play(UiSfx::CopperClick);
+                        }
                         if ui
                             .toggle_value(
                                 &mut ui_state.show_decisions,
@@ -447,6 +457,9 @@ pub fn draw_hud_system(
 
     if ui_state.show_designer {
         draw_template_designer_window(ctx, &mut sim, &loc, &mut ui_state);
+    }
+    if ui_state.show_air {
+        draw_air_window(ctx, &mut sim, &loc, &mut ui_state, state, &mut sfx);
     }
     if ui_state.show_decisions {
         draw_decisions_window(ctx, &mut sim, &loc, &mut ui_state, &mut sfx);
@@ -639,13 +652,15 @@ pub fn draw_hud_system(
                     ));
                     ui.label(format!("{}: {}", loc.0.t("prov-ic"), pe.base_ic));
                     ui.label(format!(
-                        "{}: {}/5  |  {}: {}/5  |  {}: {}/3",
+                        "{}: {}/5  |  {}: {}/5  |  {}: {}/3  |  {}: {}/5",
                         loc.0.t("bldg-infra"),
                         pe.infra_level,
                         loc.0.t("bldg-fort"),
                         pe.fort_level,
                         loc.0.t("bldg-port"),
-                        pe.port_level
+                        pe.port_level,
+                        loc.0.t("bldg-aa"),
+                        pe.aa_level
                     ));
                     let ptag = ui_state.player_tag.clone();
                     if controller_tag.as_deref() == Some(ptag.as_str()) {
@@ -684,6 +699,19 @@ pub fn draw_hud_system(
                                 && let Ok(id) = sim.0.economy_mut().enqueue_production(
                                     &ptag,
                                     "naval_port",
+                                    Some(pid),
+                                )
+                            {
+                                ui_state.last_status =
+                                    Some(format!("{} #{id}", loc.0.t("status-queued")));
+                            }
+                            if pe.aa_level < 5
+                                && ui
+                                    .small_button(format!("+{}", loc.0.t("bldg-aa")))
+                                    .clicked()
+                                && let Ok(id) = sim.0.economy_mut().enqueue_production(
+                                    &ptag,
+                                    "anti_air",
                                     Some(pid),
                                 )
                             {
@@ -3194,5 +3222,115 @@ fn draw_summary_window(
         sim.0.stats_mut().endgame_acknowledged = true;
         sim.0.clock_mut().paused = true;
         *screen = AppScreen::MainMenu;
+    }
+}
+
+fn draw_air_window(
+    ctx: &egui::Context,
+    sim: &mut SimResource,
+    loc: &LocResource,
+    ui_state: &mut UiState,
+    map_state: &MapState,
+    sfx: &mut SfxQueue,
+) {
+    let ptag = ui_state.player_tag.clone();
+    let selected_pid = map_state.selected;
+    let wings: Vec<_> = sim
+        .0
+        .air()
+        .wings
+        .values()
+        .filter(|w| w.owner_tag == ptag)
+        .cloned()
+        .collect();
+    let total_hits = sim.0.air().total_bombing_hits;
+    let total_lost = sim.0.air().total_wings_lost;
+
+    let mut cycle_mission: Option<(u64, hoc_sim::AirMission)> = None;
+    let mut assign_target: Option<(u64, u32)> = None;
+    let mut queue_item: Option<&'static str> = None;
+
+    egui::Window::new(loc.0.t("air-title"))
+        .default_width(430.0)
+        .default_height(380.0)
+        .frame(theme::copper_panel_frame())
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    palette::COPPER_GLOW,
+                    format!("{}: {}", loc.0.t("air-wings"), wings.len()),
+                );
+                ui.separator();
+                ui.small(format!("{}: {total_hits}", loc.0.t("air-hits")));
+                ui.small(format!("{}: {total_lost}", loc.0.t("air-lost")));
+            });
+            ui.horizontal(|ui| {
+                for kind in hoc_data::air::AirWingKind::ALL {
+                    if ui
+                        .small_button(format!("+{}", loc.0.t(kind.loc_key())))
+                        .clicked()
+                    {
+                        queue_item = Some(kind.production_item_id());
+                    }
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                if wings.is_empty() {
+                    ui.colored_label(palette::MUTED_TEXT, loc.0.t("air-empty"));
+                }
+                for w in &wings {
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(
+                                palette::COPPER_BRIGHT,
+                                format!("{} ({})", w.name, loc.0.t(w.kind.loc_key())),
+                            );
+                            ui.small(format!(
+                                "{} {}  {} {}",
+                                loc.0.t("army-str"),
+                                w.strength.to_num::<i32>(),
+                                loc.0.t("army-org"),
+                                w.org.to_num::<i32>()
+                            ));
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.small_button(loc.0.t(w.mission.loc_key())).clicked() {
+                                cycle_mission = Some((w.id, w.mission.next()));
+                            }
+                            ui.small(format!("{}: #{}", loc.0.t("air-target"), w.target_province));
+                            if let Some(pid) = selected_pid
+                                && ui.small_button(loc.0.t("air-assign-here")).clicked()
+                            {
+                                assign_target = Some((w.id, pid));
+                            }
+                        });
+                    });
+                }
+            });
+        });
+
+    if let Some((id, next_mis)) = cycle_mission {
+        sim.0.air_mut().set_mission(id, next_mis, None);
+        sfx.play(UiSfx::CopperClick);
+    }
+    if let Some((id, pid)) = assign_target {
+        if let Some(w) = sim.0.air_mut().wings.get_mut(&id) {
+            w.target_province = pid;
+        }
+        sfx.play(UiSfx::CopperClick);
+    }
+    if let Some(item_id) = queue_item {
+        match sim
+            .0
+            .economy_mut()
+            .enqueue_production(&ptag, item_id, selected_pid)
+        {
+            Ok(id) => {
+                sfx.play(UiSfx::CopperClick);
+                ui_state.last_status = Some(format!("{} #{id}", loc.0.t("status-queued")));
+            }
+            Err(e) => ui_state.last_status = Some(e.to_string()),
+        }
     }
 }
