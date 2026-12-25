@@ -247,12 +247,20 @@ impl MilitaryState {
         removed
     }
 
-    /// Recomputes abstract dockyard totals (controlled coastal provinces + RON bonus).
+    /// Recomputes abstract dockyard totals (controlled coastal provinces + port levels + RON bonus).
     pub fn recompute_dockyards(&mut self) {
+        self.recompute_dockyards_with_ports(None);
+    }
+
+    pub fn recompute_dockyards_with_ports(&mut self, economy: Option<&EconomyState>) {
         let mut counts: BTreeMap<String, u32> = BTreeMap::new();
         for (pid, owner) in &self.controllers {
             if self.province_nav.get(pid).is_some_and(|n| n.is_coastal) {
-                *counts.entry(owner.clone()).or_default() += 1;
+                let port_bonus = economy
+                    .and_then(|e| e.provinces.get(pid))
+                    .map(|p| u32::from(p.port_level))
+                    .unwrap_or(1);
+                *counts.entry(owner.clone()).or_default() += port_bonus.max(1);
             }
         }
         if let Some(cfg) = &self.config {
@@ -722,25 +730,58 @@ impl MilitaryState {
         cmd_bonuses: &BTreeMap<u64, crate::command::DivisionCommandBonus>,
         active_battle_divs: &mut BTreeSet<u64>,
     ) {
+        self.step_hour_full(
+            clock,
+            graph,
+            economy,
+            rng,
+            diplomacy,
+            tech_mods,
+            cmd_bonuses,
+            None,
+            active_battle_divs,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_hour_full(
+        &mut self,
+        clock: &SimClock,
+        graph: &ProvinceGraph,
+        economy: &mut EconomyState,
+        rng: &mut SimRng,
+        diplomacy: Option<&crate::diplomacy::DiplomacyState>,
+        tech_mods: &BTreeMap<String, crate::tech::TechModifiers>,
+        cmd_bonuses: &BTreeMap<u64, crate::command::DivisionCommandBonus>,
+        templates: Option<&crate::templates::TemplateState>,
+        active_battle_divs: &mut BTreeSet<u64>,
+    ) {
         let Some(cfg) = self.config.clone() else {
             return;
         };
 
-        // 1. Drain completed unit orders from production queue.
+        // 1. Drain completed unit orders and naval port upgrades from production queue.
         let pending = std::mem::take(&mut economy.pending_spawns);
         for (owner, unit_type, target) in pending {
             self.spawn_division(&owner, &unit_type, target);
         }
 
         let mut need_supply_recompute = false;
-        let mut need_dockyard_recompute = false;
+        let mut need_dockyard_recompute = std::mem::take(&mut economy.pending_port_recompute);
 
         // 2. Daily upkeep, dirty-checked supply recalculation, and out-of-supply attrition at 00:00.
         if clock.date.hour == 0 {
             let mut sup_cost: BTreeMap<String, SimFixed> = BTreeMap::new();
             let mut oil_cost: BTreeMap<String, SimFixed> = BTreeMap::new();
             for div in self.divisions.values() {
-                if let Some(ut) = cfg.unit_type(&div.unit_type) {
+                if let Some(ts) =
+                    templates.and_then(|t| t.effective_stats_for(&div.owner_tag, &div.unit_type))
+                {
+                    *sup_cost.entry(div.owner_tag.clone()).or_default() +=
+                        SimFixed::from_num(ts.supply_per_day_tenths) / 10;
+                    *oil_cost.entry(div.owner_tag.clone()).or_default() +=
+                        SimFixed::from_num(ts.oil_per_day_tenths) / 10;
+                } else if let Some(ut) = cfg.unit_type(&div.unit_type) {
                     *sup_cost.entry(div.owner_tag.clone()).or_default() +=
                         SimFixed::from_num(ut.supply_per_day_tenths) / 10;
                     *oil_cost.entry(div.owner_tag.clone()).or_default() +=
@@ -902,7 +943,20 @@ impl MilitaryState {
                 SimFixed::from_num(1) / 2
             };
             let cmd_spd = cmd_bonuses.get(&div_id).map(|b| b.speed_pct).unwrap_or(0);
-            let total_spd = div_tech.speed_bonus_pct.saturating_add(cmd_spd);
+            let tmpl_spd = templates
+                .and_then(|t| t.effective_stats_for(&div_snap.owner_tag, &div_snap.unit_type))
+                .map(|s| s.speed_pct_bonus)
+                .unwrap_or(0);
+            let infra_spd = economy
+                .provinces
+                .get(&next_pid)
+                .map(|p| u16::from(p.infra_level) * 8)
+                .unwrap_or(0);
+            let total_spd = div_tech
+                .speed_bonus_pct
+                .saturating_add(cmd_spd)
+                .saturating_add(tmpl_spd)
+                .saturating_add(infra_spd);
             let req = if div_snap.move_required_hours > SimFixed::ZERO {
                 div_snap.move_required_hours
             } else {
@@ -914,7 +968,19 @@ impl MilitaryState {
                 let next_step_req = div_snap
                     .path
                     .get(1)
-                    .map(|&p| self.move_hours_for_step_with_tech(p, &div_snap.unit_type, total_spd))
+                    .map(|&p| {
+                        let next_infra = economy
+                            .provinces
+                            .get(&p)
+                            .map(|pr| u16::from(pr.infra_level) * 8)
+                            .unwrap_or(0);
+                        let next_spd = div_tech
+                            .speed_bonus_pct
+                            .saturating_add(cmd_spd)
+                            .saturating_add(tmpl_spd)
+                            .saturating_add(next_infra);
+                        self.move_hours_for_step_with_tech(p, &div_snap.unit_type, next_spd)
+                    })
                     .unwrap_or(SimFixed::ZERO);
 
                 let embarked = next_kind == ProvinceKind::Sea;
@@ -958,6 +1024,11 @@ impl MilitaryState {
         // 4. Resolve active battles deterministically in ascending province_id order.
         let battle_pids: Vec<u32> = self.battles.keys().copied().collect();
         for pid in battle_pids {
+            let fort_level = economy
+                .provinces
+                .get(&pid)
+                .map(|p| p.fort_level)
+                .unwrap_or(0);
             let (captured, coastal) = self.resolve_battle_hour(
                 pid,
                 &cfg,
@@ -965,6 +1036,8 @@ impl MilitaryState {
                 rng,
                 tech_mods,
                 cmd_bonuses,
+                templates,
+                fort_level,
                 active_battle_divs,
             );
             if captured {
@@ -976,7 +1049,7 @@ impl MilitaryState {
         }
 
         if need_dockyard_recompute {
-            self.recompute_dockyards();
+            self.recompute_dockyards_with_ports(Some(economy));
         }
         if need_supply_recompute {
             self.recompute_supply(graph, economy);
@@ -1008,6 +1081,8 @@ impl MilitaryState {
         rng: &mut SimRng,
         tech_mods: &BTreeMap<String, crate::tech::TechModifiers>,
         cmd_bonuses: &BTreeMap<u64, crate::command::DivisionCommandBonus>,
+        templates: Option<&crate::templates::TemplateState>,
+        fort_level: u8,
         active_battle_divs: &mut BTreeSet<u64>,
     ) -> (bool, bool) {
         let Some(mut battle) = self.battles.remove(&pid) else {
@@ -1048,11 +1123,18 @@ impl MilitaryState {
             let mut sum = 0u32;
             let mut cnt = 0u32;
             for id in ids {
-                if let Some(d) = divisions.get(id)
-                    && let Some(ut) = cfg.unit_type(&d.unit_type)
-                {
-                    sum += u32::from(ut.armor_weight_pct);
-                    cnt += 1;
+                if let Some(d) = divisions.get(id) {
+                    let aw = templates
+                        .and_then(|t| t.effective_stats_for(&d.owner_tag, &d.unit_type))
+                        .map(|s| s.armor_weight_pct)
+                        .or_else(|| {
+                            cfg.unit_type(&d.unit_type)
+                                .map(|ut| u32::from(ut.armor_weight_pct))
+                        });
+                    if let Some(w) = aw {
+                        sum += w;
+                        cnt += 1;
+                    }
                 }
             }
             sum.checked_div(cnt).unwrap_or(0)
@@ -1060,18 +1142,27 @@ impl MilitaryState {
 
         let def_armor_pct = avg_armor_pct(&battle.defender_ids, &self.divisions);
         let atk_armor_pct = avg_armor_pct(&battle.attacker_ids, &self.divisions);
+        let fort_mult = 100u32.saturating_sub(u32::from(fort_level) * 8).max(55);
 
         let mut total_atk = SimFixed::ZERO;
         for &id in &battle.attacker_ids {
             active_battle_divs.insert(id);
-            if let Some(d) = self.divisions.get(&id)
-                && let Some(ut) = cfg.unit_type(&d.unit_type)
-            {
-                let str_ratio = (d.strength / SimFixed::from_num(ut.max_strength))
+            if let Some(d) = self.divisions.get(&id) {
+                let ut_opt = cfg.unit_type(&d.unit_type);
+                let tmpl_opt =
+                    templates.and_then(|t| t.effective_stats_for(&d.owner_tag, &d.unit_type));
+                let max_str = ut_opt.map(|u| u.max_strength).unwrap_or(100);
+                let (soft, hard) = if let Some(ts) = tmpl_opt {
+                    (ts.soft_attack, ts.hard_attack)
+                } else if let Some(ut) = ut_opt {
+                    (ut.soft_attack, ut.hard_attack)
+                } else {
+                    continue;
+                };
+                let str_ratio = (d.strength / SimFixed::from_num(max_str))
                     .clamp(SimFixed::ZERO, SimFixed::from_num(1));
-                let blended = (SimFixed::from_num(ut.soft_attack)
-                    * SimFixed::from_num(100 - def_armor_pct)
-                    + SimFixed::from_num(ut.hard_attack) * SimFixed::from_num(def_armor_pct))
+                let blended = (SimFixed::from_num(soft) * SimFixed::from_num(100 - def_armor_pct)
+                    + SimFixed::from_num(hard) * SimFixed::from_num(def_armor_pct))
                     / 100;
                 let tm = tech_mods.get(&d.owner_tag).copied().unwrap_or_default();
                 let cb = cmd_bonuses.get(&id).copied().unwrap_or_default();
@@ -1081,6 +1172,9 @@ impl MilitaryState {
                     + u32::from(cb.attack_pct)
                     + u32::from(cb.planning_pct);
                 power = power * SimFixed::from_num(atk_bonus_pct) / 100;
+                if fort_level > 0 {
+                    power = power * SimFixed::from_num(fort_mult) / 100;
+                }
                 if battle.is_amphibious {
                     power = power * SimFixed::from_num(cfg.amphibious_attack_pct) / 100;
                 }
@@ -1094,22 +1188,32 @@ impl MilitaryState {
         let mut total_def = SimFixed::ZERO;
         for &id in &battle.defender_ids {
             active_battle_divs.insert(id);
-            if let Some(d) = self.divisions.get(&id)
-                && let Some(ut) = cfg.unit_type(&d.unit_type)
-            {
-                let str_ratio = (d.strength / SimFixed::from_num(ut.max_strength))
+            if let Some(d) = self.divisions.get(&id) {
+                let ut_opt = cfg.unit_type(&d.unit_type);
+                let tmpl_opt =
+                    templates.and_then(|t| t.effective_stats_for(&d.owner_tag, &d.unit_type));
+                let max_str = ut_opt.map(|u| u.max_strength).unwrap_or(100);
+                let (def_val, entr_extra) = if let Some(ts) = tmpl_opt {
+                    (ts.defense, u32::from(ts.entrench_defense_bonus))
+                } else if let Some(ut) = ut_opt {
+                    (ut.defense, 0)
+                } else {
+                    continue;
+                };
+                let str_ratio = (d.strength / SimFixed::from_num(max_str))
                     .clamp(SimFixed::ZERO, SimFixed::from_num(1));
                 // Defenders use their defense rating blended with anti-armor firepower pressure.
                 let armor_pressure =
                     SimFixed::from_num(100) - SimFixed::from_num(atk_armor_pct / 4);
                 let tm = tech_mods.get(&d.owner_tag).copied().unwrap_or_default();
                 let cb = cmd_bonuses.get(&id).copied().unwrap_or_default();
-                let mut power = SimFixed::from_num(ut.defense)
-                    * str_ratio
-                    * SimFixed::from_num(tmod.defense_pct)
-                    / 100;
-                let def_bonus_pct =
-                    100u32 + u32::from(tm.defense_bonus_pct) + u32::from(cb.defense_pct);
+                let mut power =
+                    SimFixed::from_num(def_val) * str_ratio * SimFixed::from_num(tmod.defense_pct)
+                        / 100;
+                let def_bonus_pct = 100u32
+                    + u32::from(tm.defense_bonus_pct)
+                    + u32::from(cb.defense_pct)
+                    + entr_extra;
                 power = power * SimFixed::from_num(def_bonus_pct) / 100;
                 power = power * armor_pressure / 100;
                 let entr_mult = SimFixed::from_num(100) + d.entrenchment * 3;
@@ -1265,6 +1369,7 @@ pub fn hourly_military_system(
     diplomacy: Res<crate::diplomacy::DiplomacyState>,
     tech: Res<crate::tech::TechState>,
     mut command: ResMut<crate::command::CommandState>,
+    mut templates: ResMut<crate::templates::TemplateState>,
     mut economy: ResMut<EconomyState>,
     mut military: ResMut<MilitaryState>,
     mut rng: ResMut<SimRng>,
@@ -1272,7 +1377,7 @@ pub fn hourly_military_system(
     let mods = tech.all_modifiers();
     let cmd_bonuses = command.build_division_bonuses(&military);
     let mut active_battle_divs = BTreeSet::new();
-    military.step_hour_with_command(
+    military.step_hour_full(
         &clock,
         &graph,
         &mut economy,
@@ -1280,9 +1385,17 @@ pub fn hourly_military_system(
         Some(&diplomacy),
         &mods,
         &cmd_bonuses,
+        Some(&templates),
         &mut active_battle_divs,
     );
     command.award_battle_xp(&active_battle_divs, 2);
+    if !active_battle_divs.is_empty() {
+        let active_tags: BTreeSet<String> = active_battle_divs
+            .iter()
+            .filter_map(|id| military.divisions.get(id).map(|d| d.owner_tag.clone()))
+            .collect();
+        templates.grant_army_xp(&active_tags, 1);
+    }
 }
 
 #[cfg(test)]

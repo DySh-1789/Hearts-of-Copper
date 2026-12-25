@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use bevy_ecs::prelude::{Res, ResMut, Resource};
-use hoc_data::economy::{EconomyConfig, ResourceBundleDef};
+use hoc_data::economy::{BuildingKind, EconomyConfig, ResourceBundleDef};
 use hoc_data::map::{ProvinceKind, TerrainType, WorldMapData};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -113,13 +113,16 @@ pub struct PopState {
     pub satisfaction: SimFixed,
 }
 
-/// Economic profile of a single land province.
+/// Economic profile and provincial construction levels of a single land province.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvinceEcon {
     pub province_id: u32,
     pub owner_tag: String,
     pub population_thousands: u64,
     pub base_ic: u16,
+    pub infra_level: u8,
+    pub fort_level: u8,
+    pub port_level: u8,
     pub deposits: Stockpile,
 }
 
@@ -133,6 +136,7 @@ pub struct ProductionOrder {
     pub progress_ic_days: SimFixed,
     pub manpower_cost_k: u64,
     pub adds_province_ic: u16,
+    pub adds_building: Option<BuildingKind>,
 }
 
 /// Bilateral daily resource exchange agreement.
@@ -231,6 +235,8 @@ pub struct EconomyState {
     pub days_simulated: u64,
     /// Completed unit production items `(owner_tag, unit_type_id, target_province)` awaiting spawn.
     pub pending_spawns: Vec<(String, String, Option<u32>)>,
+    /// Set when a naval port finishes so military dockyard totals recompute cleanly.
+    pub pending_port_recompute: bool,
 }
 
 impl EconomyState {
@@ -261,6 +267,24 @@ impl EconomyState {
                 prov.victory_points,
                 is_major,
             );
+            let infra_level = if prov.is_capital || prov.terrain == TerrainType::Urban {
+                3
+            } else if prov.victory_points >= 5 {
+                2
+            } else {
+                1
+            };
+            let fort_level = if prov.is_capital && is_major { 1 } else { 0 };
+            let port_level = if prov.is_coastal {
+                if is_major && (prov.is_capital || prov.victory_points >= 5) {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                0
+            };
+
             *country_pop_k.entry(owner.clone()).or_default() += pop_k;
             *country_prov_ic.entry(owner.clone()).or_default() += u32::from(base_ic);
 
@@ -271,6 +295,9 @@ impl EconomyState {
                     owner_tag: owner.clone(),
                     population_thousands: pop_k,
                     base_ic,
+                    infra_level,
+                    fort_level,
+                    port_level,
                     deposits,
                 },
             );
@@ -358,6 +385,7 @@ impl EconomyState {
             next_trade_id: 1,
             days_simulated: 0,
             pending_spawns: Vec::new(),
+            pending_port_recompute: false,
         }
     }
 
@@ -389,6 +417,9 @@ impl EconomyState {
 
         let id = country.next_order_id;
         country.next_order_id += 1;
+        let inferred_building = item
+            .adds_building
+            .or_else(|| (item.adds_province_ic > 0).then_some(BuildingKind::Factory));
         country.queue.push(ProductionOrder {
             id,
             item_id: item.id.clone(),
@@ -397,6 +428,7 @@ impl EconomyState {
             progress_ic_days: SimFixed::ZERO,
             manpower_cost_k: mp_need,
             adds_province_ic: item.adds_province_ic,
+            adds_building: inferred_building,
         });
         Ok(id)
     }
@@ -534,7 +566,7 @@ impl EconomyState {
         }
 
         // 3. Per-country IC activation, POP satisfaction, supplies, manpower, and production queue.
-        let mut factory_upgrades: Vec<u32> = Vec::new();
+        let mut building_upgrades: Vec<(u32, BuildingKind)> = Vec::new();
         let mut spawned_units: Vec<(String, String, Option<u32>)> = Vec::new();
         for (tag, country) in &mut self.countries {
             let mut active_ic = country.base_ic;
@@ -608,9 +640,13 @@ impl EconomyState {
                     let done = country.queue.remove(i);
                     let item_id = done.item_id.clone();
                     *country.completed_items.entry(done.item_id).or_default() += 1;
-                    if done.adds_province_ic > 0 {
+                    if let Some(bldg) = done.adds_building {
                         if let Some(pid) = done.target_province {
-                            factory_upgrades.push(pid);
+                            building_upgrades.push((pid, bldg));
+                        }
+                    } else if done.adds_province_ic > 0 {
+                        if let Some(pid) = done.target_province {
+                            building_upgrades.push((pid, BuildingKind::Factory));
                         }
                     } else {
                         spawned_units.push((tag.clone(), item_id, done.target_province));
@@ -626,10 +662,33 @@ impl EconomyState {
             country.daily_delta = country.stockpile.sub(&prev);
         }
 
-        // Apply completed factories to province base IC outside country borrow.
-        for pid in factory_upgrades {
+        // Apply completed provincial buildings outside country borrow.
+        for (pid, bldg) in building_upgrades {
             if let Some(prov) = self.provinces.get_mut(&pid) {
-                prov.base_ic = prov.base_ic.saturating_add(1);
+                match bldg {
+                    BuildingKind::Factory => {
+                        prov.base_ic = prov.base_ic.saturating_add(1);
+                    }
+                    BuildingKind::Infrastructure => {
+                        prov.infra_level = prov
+                            .infra_level
+                            .saturating_add(1)
+                            .min(BuildingKind::Infrastructure.max_level());
+                    }
+                    BuildingKind::LandFort => {
+                        prov.fort_level = prov
+                            .fort_level
+                            .saturating_add(1)
+                            .min(BuildingKind::LandFort.max_level());
+                    }
+                    BuildingKind::Port => {
+                        prov.port_level = prov
+                            .port_level
+                            .saturating_add(1)
+                            .min(BuildingKind::Port.max_level());
+                        self.pending_port_recompute = true;
+                    }
+                }
             }
         }
         self.pending_spawns.extend(spawned_units);

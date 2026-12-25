@@ -22,7 +22,36 @@ pub struct IcSharesDef {
     pub supplies: u8,
 }
 
-/// A buildable item in the production queue (divisions, factories, etc.).
+/// Provincial construction category built through the industrial production queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum BuildingKind {
+    Factory,
+    Infrastructure,
+    LandFort,
+    Port,
+}
+
+impl BuildingKind {
+    pub fn max_level(self) -> u8 {
+        match self {
+            BuildingKind::Factory => 20,
+            BuildingKind::Infrastructure => 5,
+            BuildingKind::LandFort => 5,
+            BuildingKind::Port => 3,
+        }
+    }
+
+    pub fn loc_key(self) -> &'static str {
+        match self {
+            BuildingKind::Factory => "bldg-factory",
+            BuildingKind::Infrastructure => "bldg-infra",
+            BuildingKind::LandFort => "bldg-fort",
+            BuildingKind::Port => "bldg-port",
+        }
+    }
+}
+
+/// A buildable item in the production queue (divisions, factories, provincial buildings).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProductionItemDef {
     pub id: String,
@@ -30,6 +59,8 @@ pub struct ProductionItemDef {
     pub cost_ic_days: u32,
     pub manpower_thousands: u32,
     pub adds_province_ic: u16,
+    #[serde(default)]
+    pub adds_building: Option<BuildingKind>,
     #[serde(default)]
     pub requires_tech: Option<String>,
 }

@@ -253,6 +253,7 @@ pub fn draw_hud_system(
                         ui.toggle_value(&mut ui_state.show_prod, loc.0.t("hud-panel-production"));
                         ui.toggle_value(&mut ui_state.show_trade, loc.0.t("hud-panel-trade"));
                         ui.toggle_value(&mut ui_state.show_army, loc.0.t("hud-panel-army"));
+                        ui.toggle_value(&mut ui_state.show_designer, loc.0.t("hud-panel-designer"));
                         ui.toggle_value(&mut ui_state.show_dip, loc.0.t("hud-panel-diplomacy"));
                         ui.toggle_value(&mut ui_state.show_tech, loc.0.t("hud-panel-tech"));
                         let ev_pending = sim.0.events().pending_player_events.len();
@@ -411,6 +412,10 @@ pub fn draw_hud_system(
                 cam_tf.translation.y = target.y;
             }
         }
+    }
+
+    if ui_state.show_designer {
+        draw_template_designer_window(ctx, &mut sim, &loc, &mut ui_state);
     }
 
     // Stage 5-8 windows: Diplomacy, Tech Tree, Events Log, Saves, General Picker, and Popups.
@@ -587,13 +592,67 @@ pub fn draw_hud_system(
                     ui.colored_label(sup_color, loc.0.t(sup_key));
                 }
 
-                if let Some(pe) = sim.0.economy().provinces.get(&pid) {
+                if let Some(pe) = sim.0.economy().provinces.get(&pid).cloned() {
                     ui.label(format!(
                         "{}: {}k",
                         loc.0.t("prov-pop"),
                         pe.population_thousands
                     ));
                     ui.label(format!("{}: {}", loc.0.t("prov-ic"), pe.base_ic));
+                    ui.label(format!(
+                        "{}: {}/5  |  {}: {}/5  |  {}: {}/3",
+                        loc.0.t("bldg-infra"),
+                        pe.infra_level,
+                        loc.0.t("bldg-fort"),
+                        pe.fort_level,
+                        loc.0.t("bldg-port"),
+                        pe.port_level
+                    ));
+                    let ptag = ui_state.player_tag.clone();
+                    if controller_tag.as_deref() == Some(ptag.as_str()) {
+                        ui.horizontal(|ui| {
+                            if pe.infra_level < 5
+                                && ui
+                                    .small_button(format!("+{}", loc.0.t("bldg-infra")))
+                                    .clicked()
+                                && let Ok(id) = sim.0.economy_mut().enqueue_production(
+                                    &ptag,
+                                    "infrastructure",
+                                    Some(pid),
+                                )
+                            {
+                                ui_state.last_status =
+                                    Some(format!("{} #{id}", loc.0.t("status-queued")));
+                            }
+                            if pe.fort_level < 5
+                                && ui
+                                    .small_button(format!("+{}", loc.0.t("bldg-fort")))
+                                    .clicked()
+                                && let Ok(id) = sim.0.economy_mut().enqueue_production(
+                                    &ptag,
+                                    "land_fort",
+                                    Some(pid),
+                                )
+                            {
+                                ui_state.last_status =
+                                    Some(format!("{} #{id}", loc.0.t("status-queued")));
+                            }
+                            if prov.is_coastal
+                                && pe.port_level < 3
+                                && ui
+                                    .small_button(format!("+{}", loc.0.t("bldg-port")))
+                                    .clicked()
+                                && let Ok(id) = sim.0.economy_mut().enqueue_production(
+                                    &ptag,
+                                    "naval_port",
+                                    Some(pid),
+                                )
+                            {
+                                ui_state.last_status =
+                                    Some(format!("{} #{id}", loc.0.t("status-queued")));
+                            }
+                        });
+                    }
                     ui.label(format!(
                         "{}: {}:{} {}:{} {}:{} {}:{}",
                         loc.0.t("prov-deposits"),
@@ -2668,5 +2727,191 @@ fn draw_general_picker(
     }
     if close {
         ui_state.general_picker_army = None;
+    }
+}
+
+fn cycle_battalion(
+    cur: Option<hoc_data::templates::BattalionKind>,
+) -> Option<hoc_data::templates::BattalionKind> {
+    use hoc_data::templates::BattalionKind;
+    match cur {
+        None => Some(BattalionKind::Infantry),
+        Some(BattalionKind::Infantry) => Some(BattalionKind::Motorized),
+        Some(BattalionKind::Motorized) => Some(BattalionKind::Mechanized),
+        Some(BattalionKind::Mechanized) => Some(BattalionKind::LightArmor),
+        Some(BattalionKind::LightArmor) => Some(BattalionKind::MediumArmor),
+        Some(BattalionKind::MediumArmor) => Some(BattalionKind::HeavyArmor),
+        Some(BattalionKind::HeavyArmor) => None,
+    }
+}
+
+fn cycle_support(
+    cur: Option<hoc_data::templates::SupportKind>,
+) -> Option<hoc_data::templates::SupportKind> {
+    use hoc_data::templates::SupportKind;
+    match cur {
+        None => Some(SupportKind::Artillery),
+        Some(SupportKind::Artillery) => Some(SupportKind::AntiTank),
+        Some(SupportKind::AntiTank) => Some(SupportKind::Engineers),
+        Some(SupportKind::Engineers) => Some(SupportKind::Recon),
+        Some(SupportKind::Recon) => Some(SupportKind::Logistics),
+        Some(SupportKind::Logistics) => None,
+    }
+}
+
+fn draw_template_designer_window(
+    ctx: &egui::Context,
+    sim: &mut SimResource,
+    loc: &LocResource,
+    ui_state: &mut UiState,
+) {
+    let ptag = ui_state.player_tag.clone();
+    let xp = sim.0.templates().xp_for(&ptag);
+    let tmpl_list = sim
+        .0
+        .templates()
+        .templates
+        .get(&ptag)
+        .cloned()
+        .unwrap_or_default();
+    if tmpl_list.is_empty() {
+        return;
+    }
+    if !tmpl_list
+        .iter()
+        .any(|t| t.id == ui_state.designer_template_id)
+    {
+        ui_state.designer_template_id = tmpl_list[0].id.clone();
+    }
+    let active_tmpl = tmpl_list
+        .iter()
+        .find(|t| t.id == ui_state.designer_template_id)
+        .cloned()
+        .unwrap_or_else(|| tmpl_list[0].clone());
+    let stats = sim.0.templates().compute_stats(&active_tmpl);
+
+    let mut bat_edit: Option<(usize, Option<hoc_data::templates::BattalionKind>)> = None;
+    let mut sup_edit: Option<(usize, Option<hoc_data::templates::SupportKind>)> = None;
+    let mut create_new: Option<String> = None;
+
+    egui::Window::new(loc.0.t("designer-title"))
+        .default_pos(egui::pos2(360.0, 96.0))
+        .default_width(390.0)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    palette::COPPER_GLOW,
+                    format!("{}: {xp}", loc.0.t("designer-xp")),
+                );
+                ui.separator();
+                egui::ComboBox::from_id_salt("designer_tmpl_combo")
+                    .selected_text(&active_tmpl.name)
+                    .show_ui(ui, |ui| {
+                        for t in &tmpl_list {
+                            ui.selectable_value(
+                                &mut ui_state.designer_template_id,
+                                t.id.clone(),
+                                &t.name,
+                            );
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut ui_state.designer_new_name)
+                        .desired_width(140.0),
+                );
+                if ui.button(loc.0.t("designer-new")).clicked() {
+                    create_new = Some(ui_state.designer_new_name.trim().to_string());
+                }
+            });
+            ui.separator();
+
+            ui.strong(loc.0.t("designer-battalions"));
+            egui::Grid::new("designer_3x3_grid")
+                .spacing(egui::vec2(6.0, 6.0))
+                .show(ui, |ui| {
+                    for row in 0..3 {
+                        for col in 0..3 {
+                            let idx = row * 3 + col;
+                            let cur = active_tmpl.battalions[idx];
+                            let lbl = cur
+                                .map(|b| format!("{} ({})", loc.0.t(b.loc_key()), b.short_code()))
+                                .unwrap_or_else(|| loc.0.t("designer-empty-slot"));
+                            let btn = egui::Button::new(lbl).min_size(egui::vec2(106.0, 28.0));
+                            if ui.add(btn).clicked() {
+                                bat_edit = Some((idx, cycle_battalion(cur)));
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+
+            ui.add_space(6.0);
+            ui.strong(loc.0.t("designer-support"));
+            ui.horizontal(|ui| {
+                for (slot, &cur) in active_tmpl.support.iter().enumerate() {
+                    let lbl = cur
+                        .map(|s| format!("{} ({})", loc.0.t(s.loc_key()), s.short_code()))
+                        .unwrap_or_else(|| loc.0.t("designer-empty-slot"));
+                    let btn = egui::Button::new(lbl).min_size(egui::vec2(106.0, 26.0));
+                    if ui.add(btn).clicked() {
+                        sup_edit = Some((slot, cycle_support(cur)));
+                    }
+                }
+            });
+
+            ui.separator();
+            ui.label(format!(
+                "{}: {}  |  {}: {}  |  {}: {}  |  {}: {}%",
+                loc.0.t("designer-soft"),
+                stats.soft_attack,
+                loc.0.t("designer-hard"),
+                stats.hard_attack,
+                loc.0.t("designer-def"),
+                stats.defense,
+                loc.0.t("designer-armor"),
+                stats.armor_weight_pct
+            ));
+            ui.label(format!(
+                "{}: {} kph  |  {}: {}  |  {}: {} ICd  |  {}: {}k",
+                loc.0.t("designer-spd"),
+                stats.speed_kph,
+                loc.0.t("army-org"),
+                stats.max_org,
+                loc.0.t("designer-cost"),
+                stats.cost_ic_days,
+                loc.0.t("hud-mp"),
+                stats.manpower_k
+            ));
+        });
+
+    if let Some((slot, kind)) = bat_edit {
+        match sim
+            .0
+            .templates_mut()
+            .set_battalion(&ptag, &ui_state.designer_template_id, slot, kind)
+        {
+            Ok(()) => {}
+            Err(e) => ui_state.last_status = Some(e.to_string()),
+        }
+    }
+    if let Some((slot, kind)) = sup_edit {
+        match sim
+            .0
+            .templates_mut()
+            .set_support(&ptag, &ui_state.designer_template_id, slot, kind)
+        {
+            Ok(()) => {}
+            Err(e) => ui_state.last_status = Some(e.to_string()),
+        }
+    }
+    if let Some(name) = create_new
+        && !name.is_empty()
+    {
+        match sim.0.templates_mut().create_custom_template(&ptag, name) {
+            Ok(id) => ui_state.designer_template_id = id,
+            Err(e) => ui_state.last_status = Some(e.to_string()),
+        }
     }
 }

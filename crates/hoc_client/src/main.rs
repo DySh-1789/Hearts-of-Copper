@@ -18,6 +18,7 @@ use hoc_data::events::EventsConfig;
 use hoc_data::generals::GeneralsConfig;
 use hoc_data::military::MilitaryConfig;
 use hoc_data::tech::TechConfig;
+use hoc_data::templates::TemplatesConfig;
 use hoc_sim::{
     ResourceKind, SaveMetadata, SimWorld, delete_save_file, list_save_files, load_from_file,
     sanitize_slot_name, save_path_for_slot, save_to_file,
@@ -89,29 +90,26 @@ pub struct AiConfigAsset(pub AiConfig);
 #[serde(transparent)]
 pub struct GeneralsConfigAsset(pub GeneralsConfig);
 
+/// Bevy asset wrapper for `assets/data/templates_config.ron`.
+#[derive(Asset, TypePath, Debug, Clone, Deserialize)]
+#[serde(transparent)]
+pub struct TemplatesConfigAsset(pub TemplatesConfig);
+
 #[derive(Resource)]
 pub struct ConfigHandle(pub Handle<GameConfigAsset>);
 
+/// Unified resource bundling all embedded/fallback RON game configs (keeps Bevy system signatures compact).
 #[derive(Resource)]
-pub struct EconConfigFallback(pub EconomyConfig);
-
-#[derive(Resource)]
-pub struct MilConfigFallback(pub MilitaryConfig);
-
-#[derive(Resource)]
-pub struct DipConfigFallback(pub DiplomacyConfig);
-
-#[derive(Resource)]
-pub struct EvConfigFallback(pub EventsConfig);
-
-#[derive(Resource)]
-pub struct TechConfigFallback(pub TechConfig);
-
-#[derive(Resource)]
-pub struct AiConfigFallback(pub AiConfig);
-
-#[derive(Resource)]
-pub struct GeneralsConfigFallback(pub GeneralsConfig);
+pub struct GameConfigsFallback {
+    pub econ: EconomyConfig,
+    pub mil: MilitaryConfig,
+    pub dip: DiplomacyConfig,
+    pub ev: EventsConfig,
+    pub tech: TechConfig,
+    pub ai: AiConfig,
+    pub generals: GeneralsConfig,
+    pub templates: TemplatesConfig,
+}
 
 #[derive(Resource)]
 pub struct SimResource(pub SimWorld);
@@ -119,7 +117,7 @@ pub struct SimResource(pub SimWorld);
 #[derive(Resource, Default)]
 pub struct InspectorOpen(pub bool);
 
-/// Interactive UI panel toggles and draft form values across Stages 3-8.
+/// Interactive UI panel toggles and draft form values across Stages 3-9.
 #[derive(Resource)]
 pub struct UiState {
     pub player_tag: String,
@@ -128,10 +126,13 @@ pub struct UiState {
     pub show_prod: bool,
     pub show_trade: bool,
     pub show_army: bool,
+    pub show_designer: bool,
     pub show_dip: bool,
     pub show_tech: bool,
     pub show_events: bool,
     pub show_saves: bool,
+    pub designer_template_id: String,
+    pub designer_new_name: String,
     pub selected_divs: Vec<u64>,
     pub selected_army_id: Option<u64>,
     pub general_picker_army: Option<u64>,
@@ -163,10 +164,13 @@ impl Default for UiState {
             show_prod: false,
             show_trade: false,
             show_army: false,
+            show_designer: false,
             show_dip: false,
             show_tech: false,
             show_events: false,
             show_saves: false,
+            designer_template_id: "infantry_div".to_string(),
+            designer_new_name: "Shock Div".to_string(),
             selected_divs: Vec::new(),
             selected_army_id: None,
             general_picker_army: None,
@@ -345,6 +349,9 @@ fn main() {
     let default_gen =
         GeneralsConfig::from_ron_str(include_str!("../../../assets/data/generals_config.ron"))
             .expect("default generals_config.ron must be valid");
+    let default_tmpl =
+        TemplatesConfig::from_ron_str(include_str!("../../../assets/data/templates_config.ron"))
+            .expect("default templates_config.ron must be valid");
     let sim = SimWorld::new(&default_cfg, 1936);
 
     let mut app = App::new();
@@ -366,6 +373,7 @@ fn main() {
             RonAssetPlugin::<TechConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<AiConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<GeneralsConfigAsset>::new(&["ron"]),
+            RonAssetPlugin::<TemplatesConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<WorldMapAsset>::new(&["ron"]),
             Material2dPlugin::<WorldMapMaterial>::default(),
             EguiPlugin::default(),
@@ -376,13 +384,16 @@ fn main() {
         .init_resource::<InspectorOpen>()
         .init_resource::<UiState>()
         .init_resource::<SimTickTimer>()
-        .insert_resource(EconConfigFallback(default_econ))
-        .insert_resource(MilConfigFallback(default_mil))
-        .insert_resource(DipConfigFallback(default_dip))
-        .insert_resource(EvConfigFallback(default_ev))
-        .insert_resource(TechConfigFallback(default_tech))
-        .insert_resource(AiConfigFallback(default_ai))
-        .insert_resource(GeneralsConfigFallback(default_gen))
+        .insert_resource(GameConfigsFallback {
+            econ: default_econ,
+            mil: default_mil,
+            dip: default_dip,
+            ev: default_ev,
+            tech: default_tech,
+            ai: default_ai,
+            generals: default_gen,
+            templates: default_tmpl,
+        })
         .insert_resource(SimResource(sim))
         .add_systems(Startup, (setup_system, map::load_map_assets))
         .add_systems(
@@ -555,6 +566,8 @@ fn utility_hotkeys_system(
             ui_state.show_tech = false;
         } else if ui_state.show_dip {
             ui_state.show_dip = false;
+        } else if ui_state.show_designer {
+            ui_state.show_designer = false;
         } else if ui_state.show_army {
             ui_state.show_army = false;
         } else if ui_state.show_trade {

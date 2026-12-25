@@ -17,11 +17,7 @@ use hoc_data::map::{ProvinceKind, WorldMapData, pack_rgb};
 use hoc_sim::{DiplomacyState, EconomyState, MilitaryState, SimFixed};
 use serde::Deserialize;
 
-use crate::{
-    AiConfigFallback, AppScreen, DipConfigFallback, EconConfigFallback, EvConfigFallback,
-    GeneralsConfigFallback, MapOrderMode, MilConfigFallback, SimResource, TechConfigFallback,
-    UiState,
-};
+use crate::{AppScreen, GameConfigsFallback, MapOrderMode, SimResource, UiState};
 
 /// Embedded shader handle so `hoc_client.exe` works standalone without `assets/shaders/`.
 pub const WORLD_MAP_SHADER_HANDLE: Handle<Shader> =
@@ -227,13 +223,7 @@ pub fn initialize_map_when_ready(
     pending: Option<Res<PendingMapAssets>>,
     existing: Option<Res<MapState>>,
     meta_assets: Res<Assets<WorldMapAsset>>,
-    econ_cfg: Res<EconConfigFallback>,
-    mil_cfg: Res<MilConfigFallback>,
-    dip_cfg: Res<DipConfigFallback>,
-    ev_cfg: Res<EvConfigFallback>,
-    tech_cfg: Res<TechConfigFallback>,
-    ai_cfg: Res<AiConfigFallback>,
-    gen_cfg: Res<GeneralsConfigFallback>,
+    cfgs: Res<GameConfigsFallback>,
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<WorldMapMaterial>>,
@@ -329,12 +319,13 @@ pub fn initialize_map_when_ready(
     id_image.sampler = ImageSampler::nearest();
     let id_handle = images.add(id_image);
 
-    // Initialize deterministic graph + economy + military + Stage 5/6/8 systems in the headless simulation.
-    sim.0.initialize_world(&data, &econ_cfg.0, &mil_cfg.0);
+    // Initialize deterministic graph + economy + military + Stage 5/6/8/9 systems in the headless simulation.
+    sim.0.initialize_world(&data, &cfgs.econ, &cfgs.mil);
     sim.0
-        .initialize_stage5(&data, &dip_cfg.0, &ev_cfg.0, &tech_cfg.0);
-    sim.0.initialize_ai(&ai_cfg.0);
-    sim.0.initialize_command(&data, &gen_cfg.0);
+        .initialize_stage5(&data, &cfgs.dip, &cfgs.ev, &cfgs.tech);
+    sim.0.initialize_ai(&cfgs.ai);
+    sim.0.initialize_command(&data, &cfgs.generals);
+    sim.0.initialize_templates(&data, &cfgs.templates);
 
     let lut_width = 256u32;
     let lut_height = 64u32;

@@ -8,6 +8,7 @@ pub mod loc;
 pub mod map;
 pub mod military;
 pub mod tech;
+pub mod templates;
 
 use thiserror::Error;
 

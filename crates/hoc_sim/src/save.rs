@@ -12,10 +12,11 @@ use crate::economy::EconomyState;
 use crate::events::EventsState;
 use crate::military::MilitaryState;
 use crate::tech::TechState;
+use crate::templates::TemplateState;
 use crate::{SimClock, SimRng};
 
 /// Current binary save format version.
-pub const SAVE_FORMAT_VERSION: u32 = 6;
+pub const SAVE_FORMAT_VERSION: u32 = 7;
 
 /// File extension used for compressed `Hearts of Copper` save games.
 pub const SAVE_FILE_EXT: &str = "hoc";
@@ -42,6 +43,7 @@ pub struct SaveGame {
     pub tech: TechState,
     pub ai: AiState,
     pub command: CommandState,
+    pub templates: TemplateState,
 }
 
 #[derive(Debug, Error)]
@@ -194,6 +196,7 @@ mod tests {
             tech: TechState::default(),
             ai: AiState::default(),
             command: CommandState::default(),
+            templates: TemplateState::default(),
         };
         (clock, rng, save)
     }

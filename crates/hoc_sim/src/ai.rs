@@ -47,6 +47,24 @@ impl AiState {
         tech: &mut TechState,
         graph: &ProvinceGraph,
     ) {
+        self.evaluate_day_full(
+            day_index, player_tag, economy, military, diplomacy, tech, None, graph,
+        );
+    }
+
+    /// Extended Stage 9 daily AI pass including Army XP template upgrades and naval landings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_day_full(
+        &mut self,
+        day_index: u64,
+        player_tag: &str,
+        economy: &mut EconomyState,
+        military: &mut MilitaryState,
+        diplomacy: &DiplomacyState,
+        tech: &mut TechState,
+        mut templates: Option<&mut crate::templates::TemplateState>,
+        graph: &ProvinceGraph,
+    ) {
         if !self.enabled {
             return;
         }
@@ -98,6 +116,9 @@ impl AiState {
                     tech,
                 );
                 self.eval_research(&tag, at_war, &cfg, tech);
+                if let Some(ts) = templates.as_deref_mut() {
+                    self.eval_templates(&tag, ts);
+                }
             }
             if at_war {
                 self.eval_wartime_military(
@@ -109,6 +130,17 @@ impl AiState {
                     &prov_div_map,
                     &tech_mods,
                 );
+                if is_periodic_day && military.has_sea_control(&tag) {
+                    self.eval_amphibious_invasion(
+                        &tag,
+                        economy,
+                        military,
+                        diplomacy,
+                        graph,
+                        &prov_div_map,
+                        &tech_mods,
+                    );
+                }
             } else if is_periodic_day && div_counts_by_tag.get(&tag).copied().unwrap_or(0) >= 3 {
                 self.eval_peacetime_garrison(&tag, military, diplomacy, graph, &tech_mods);
             }
@@ -194,7 +226,8 @@ impl AiState {
         let sup_healthy =
             ce_snap.stockpile.supplies >= SimFixed::from_num(cfg.peacetime_supply_target / 2);
 
-        let mut best: Option<(u32, String, u16)> = None;
+        // Handle provincial buildings cleanly rather than falling through to unit weights.
+        let mut best: Option<(u32, String, Option<hoc_data::economy::BuildingKind>)> = None;
         for item in &econ_cfg.production_items {
             if !tech.is_item_unlocked(tag, &item.id, &econ_cfg) {
                 continue;
@@ -202,11 +235,42 @@ impl AiState {
             if mp_k < u64::from(item.manpower_thousands) {
                 continue;
             }
-            let score = if item.adds_province_ic > 0 {
-                if at_war || !sup_healthy || base_ic >= 100 {
-                    20
-                } else {
-                    cfg.weight_factory + u32::from(base_ic < 25) * 18
+            let bldg = item.adds_building.or_else(|| {
+                (item.adds_province_ic > 0).then_some(hoc_data::economy::BuildingKind::Factory)
+            });
+            let score = if let Some(bk) = bldg {
+                match bk {
+                    hoc_data::economy::BuildingKind::Factory => {
+                        if at_war || !sup_healthy || base_ic >= 100 {
+                            20
+                        } else {
+                            cfg.weight_factory + u32::from(base_ic < 25) * 18
+                        }
+                    }
+                    hoc_data::economy::BuildingKind::Infrastructure => {
+                        if !at_war && base_ic >= 15 && ce_snap.queue.is_empty() {
+                            52
+                        } else {
+                            22
+                        }
+                    }
+                    hoc_data::economy::BuildingKind::LandFort => {
+                        if at_war && base_ic >= 15 {
+                            48
+                        } else {
+                            18
+                        }
+                    }
+                    hoc_data::economy::BuildingKind::Port => {
+                        if !at_war
+                            && base_ic >= 25
+                            && military.dockyards.get(tag).copied().unwrap_or(0) < 4
+                        {
+                            40
+                        } else {
+                            12
+                        }
+                    }
                 }
             } else {
                 let army_urgency = if at_war {
@@ -256,24 +320,35 @@ impl AiState {
                     .as_ref()
                     .is_none_or(|(best_score, _, _)| score > *best_score)
             {
-                best = Some((score, item.id.clone(), item.adds_province_ic));
+                best = Some((score, item.id.clone(), bldg));
             }
         }
 
-        if let Some((_, item_id, adds_ic)) = best {
-            let target_prov = if adds_ic > 0 {
-                military
-                    .capitals
-                    .get(tag)
-                    .copied()
-                    .filter(|p| military.controllers.get(p).map(String::as_str) == Some(tag))
-                    .or_else(|| {
-                        military
-                            .controllers
-                            .iter()
-                            .find(|(_, ctrl)| ctrl.as_str() == tag)
-                            .map(|(&pid, _)| pid)
-                    })
+        if let Some((_, item_id, bldg)) = best {
+            let target_prov = if let Some(bk) = bldg {
+                match bk {
+                    hoc_data::economy::BuildingKind::Port => military
+                        .controllers
+                        .iter()
+                        .find(|(pid, ctrl)| {
+                            ctrl.as_str() == tag
+                                && military.province_nav.get(pid).is_some_and(|n| n.is_coastal)
+                                && economy.provinces.get(pid).is_some_and(|p| p.port_level < 3)
+                        })
+                        .map(|(&pid, _)| pid),
+                    _ => military
+                        .capitals
+                        .get(tag)
+                        .copied()
+                        .filter(|p| military.controllers.get(p).map(String::as_str) == Some(tag))
+                        .or_else(|| {
+                            military
+                                .controllers
+                                .iter()
+                                .find(|(_, ctrl)| ctrl.as_str() == tag)
+                                .map(|(&pid, _)| pid)
+                        }),
+                }
             } else {
                 military.capitals.get(tag).copied()
             };
@@ -551,6 +626,99 @@ impl AiState {
                 Some(diplomacy),
                 tech_mods,
             ) > 0
+        {
+            self.decisions_made = self.decisions_made.saturating_add(1);
+        }
+    }
+
+    fn eval_templates(&mut self, tag: &str, templates: &mut crate::templates::TemplateState) {
+        if templates.xp_for(tag) < 15 {
+            return;
+        }
+        let Some(tmpl) = templates.find_template(tag, "infantry_div").cloned() else {
+            return;
+        };
+        let desired = [
+            hoc_data::templates::SupportKind::Engineers,
+            hoc_data::templates::SupportKind::AntiTank,
+            hoc_data::templates::SupportKind::Logistics,
+        ];
+        for (slot_idx, kind) in desired.into_iter().enumerate() {
+            if slot_idx < 3
+                && tmpl.support[slot_idx].is_none()
+                && !tmpl.support.contains(&Some(kind))
+                && templates
+                    .set_support(tag, "infantry_div", slot_idx, Some(kind))
+                    .is_ok()
+            {
+                self.decisions_made = self.decisions_made.saturating_add(1);
+                return;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_amphibious_invasion(
+        &mut self,
+        tag: &str,
+        economy: &EconomyState,
+        military: &mut MilitaryState,
+        diplomacy: &DiplomacyState,
+        graph: &ProvinceGraph,
+        prov_div_map: &BTreeMap<u32, BTreeMap<String, u32>>,
+        tech_mods: &BTreeMap<String, crate::tech::TechModifiers>,
+    ) {
+        // Find one idle supplied division standing on a controlled coastal port.
+        let staging_div = military
+            .divisions
+            .values()
+            .find(|d| {
+                d.owner_tag == tag
+                    && d.path.is_empty()
+                    && !d.in_combat
+                    && !d.is_embarked
+                    && d.in_supply
+                    && economy
+                        .provinces
+                        .get(&d.province_id)
+                        .is_some_and(|p| p.port_level >= 1)
+                    && military
+                        .province_nav
+                        .get(&d.province_id)
+                        .is_some_and(|n| n.is_coastal)
+            })
+            .map(|d| d.id);
+        let Some(div_id) = staging_div else {
+            return;
+        };
+
+        // Pick an undefended enemy coastal province (preferring ports).
+        let target = military
+            .controllers
+            .iter()
+            .filter(|(pid, ctrl)| {
+                military.are_at_war(tag, ctrl)
+                    && military
+                        .province_nav
+                        .get(pid)
+                        .is_some_and(|n| n.is_coastal && n.kind == ProvinceKind::Land)
+                    && prov_div_map
+                        .get(pid)
+                        .is_none_or(|m| m.values().sum::<u32>() == 0)
+            })
+            .max_by_key(|(pid, _)| {
+                let port = economy
+                    .provinces
+                    .get(pid)
+                    .map(|p| p.port_level)
+                    .unwrap_or(0);
+                (port, u32::MAX - **pid)
+            })
+            .map(|(&pid, _)| pid);
+
+        if let Some(dest) = target
+            && military.order_move_with_context(&[div_id], dest, graph, Some(diplomacy), tech_mods)
+                > 0
         {
             self.decisions_made = self.decisions_made.saturating_add(1);
         }

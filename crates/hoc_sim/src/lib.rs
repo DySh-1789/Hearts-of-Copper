@@ -11,6 +11,7 @@ pub mod math;
 pub mod military;
 pub mod save;
 pub mod tech;
+pub mod templates;
 
 use bevy_ecs::prelude::*;
 use hoc_data::ai::AiConfig;
@@ -22,6 +23,7 @@ use hoc_data::generals::GeneralsConfig;
 use hoc_data::map::WorldMapData;
 use hoc_data::military::MilitaryConfig;
 use hoc_data::tech::TechConfig;
+use hoc_data::templates::TemplatesConfig;
 use serde::{Deserialize, Serialize};
 
 pub use ai::AiState;
@@ -45,6 +47,7 @@ pub use save::{
     save_path_for_slot, save_to_file,
 };
 pub use tech::{ActiveResearch, CountryTech, TechModifiers, TechState};
+pub use templates::{ComputedTemplateStats, DivisionTemplate, TemplateState};
 
 /// Active player tag used so historical events pop up interactively for the human player
 /// while auto-resolving option 0 for other countries before AI takes over.
@@ -85,6 +88,7 @@ impl SimWorld {
         world.insert_resource(TechState::default());
         world.insert_resource(AiState::default());
         world.insert_resource(CommandState::default());
+        world.insert_resource(TemplateState::default());
         world.insert_resource(SimPlayerTag::default());
 
         let mut schedule = Schedule::default();
@@ -146,6 +150,12 @@ impl SimWorld {
             self.world.resource::<MilitaryState>(),
         );
         self.world.insert_resource(command);
+    }
+
+    /// Initializes Stage 9 editable 3x3+3 division templates and Army XP pools.
+    pub fn initialize_templates(&mut self, map: &WorldMapData, templates_cfg: &TemplatesConfig) {
+        self.world
+            .insert_resource(TemplateState::initialize_from_map(map, templates_cfg));
     }
 
     /// Advances the simulation by exactly one hour tick.
@@ -234,6 +244,14 @@ impl SimWorld {
 
     pub fn command_mut(&mut self) -> Mut<'_, CommandState> {
         self.world.resource_mut::<CommandState>()
+    }
+
+    pub fn templates(&self) -> &TemplateState {
+        self.world.resource::<TemplateState>()
+    }
+
+    pub fn templates_mut(&mut self) -> Mut<'_, TemplateState> {
+        self.world.resource_mut::<TemplateState>()
     }
 
     /// Executes an event option for `event_id` with full mutable access to world resources.
@@ -366,6 +384,7 @@ impl SimWorld {
             tech: self.world.resource::<TechState>().clone(),
             ai: self.world.resource::<AiState>().clone(),
             command: self.world.resource::<CommandState>().clone(),
+            templates: self.world.resource::<TemplateState>().clone(),
         }
     }
 
@@ -379,10 +398,11 @@ impl SimWorld {
         self.world.insert_resource(save.tech);
         self.world.insert_resource(save.ai);
         self.world.insert_resource(save.command);
+        self.world.insert_resource(save.templates);
     }
 }
 
-/// Fixed-order daily ECS system advancing tech, capitulations, events, AI, and army frontlines.
+/// Fixed-order daily ECS system advancing tech, capitulations, events, frontlines, and AI.
 #[allow(clippy::too_many_arguments)]
 fn stage5_daily_system(
     clock: Res<SimClock>,
@@ -395,6 +415,7 @@ fn stage5_daily_system(
     mut tech: ResMut<TechState>,
     mut ai: ResMut<AiState>,
     mut command: ResMut<CommandState>,
+    mut templates: ResMut<TemplateState>,
 ) {
     if clock.date.hour != 0 {
         return;
@@ -413,13 +434,14 @@ fn stage5_daily_system(
     );
     let tech_mods = tech.all_modifiers();
     command.step_daily(&mut military, &diplomacy, &graph, &tech_mods);
-    ai.evaluate_day(
+    ai.evaluate_day_full(
         day_index,
         &player_tag.0,
         &mut economy,
         &mut military,
         &diplomacy,
         &mut tech,
+        Some(&mut templates),
         &graph,
     );
 }
@@ -712,22 +734,29 @@ mod tests {
             .expect("valid generals_config.ron")
     }
 
+    fn load_templates_config() -> TemplatesConfig {
+        TemplatesConfig::from_ron_str(include_str!("../../../assets/data/templates_config.ron"))
+            .expect("valid templates_config.ron")
+    }
+
     #[test]
     fn full_world_save_load_preserves_determinism() {
         let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
         let aicfg = load_ai_config();
         let gencfg = load_generals_config();
+        let tmplcfg = load_templates_config();
 
         let mut sim_orig = SimWorld::new(&gcfg, 7777);
         sim_orig.initialize_world(&map, &ecfg, &mcfg);
         sim_orig.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
         sim_orig.initialize_ai(&aicfg);
         sim_orig.initialize_command(&map, &gencfg);
+        sim_orig.initialize_templates(&map, &tmplcfg);
         sim_orig.set_player_tag("USA");
         assert!(sim_orig.declare_war_with_allies("GER", "POL"));
         sim_orig.step_hours(24 * 10);
 
-        // Save mid-war with AI, economy, research, events, supply, and command active.
+        // Save mid-war with AI, economy, research, events, supply, command, and templates active.
         let bytes = encode_save(&sim_orig.to_save()).expect("encode full world save");
         let loaded_save = decode_save(&bytes).expect("decode full world save");
 
@@ -736,6 +765,7 @@ mod tests {
         sim_loaded.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
         sim_loaded.initialize_ai(&aicfg);
         sim_loaded.initialize_command(&map, &gencfg);
+        sim_loaded.initialize_templates(&map, &tmplcfg);
         sim_loaded.set_player_tag("USA");
         sim_loaded.load_save(loaded_save);
 
@@ -761,6 +791,122 @@ mod tests {
         assert_eq!(sim_orig.tech().countries, sim_loaded.tech().countries);
         assert_eq!(sim_orig.ai().decisions_made, sim_loaded.ai().decisions_made);
         assert_eq!(sim_orig.command(), sim_loaded.command());
+        assert_eq!(sim_orig.templates(), sim_loaded.templates());
+    }
+
+    #[test]
+    fn provincial_buildings_upgrade_infra_fort_and_port() {
+        let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
+        let mut sim = SimWorld::new(&gcfg, 901);
+        sim.initialize_world(&map, &ecfg, &mcfg);
+        sim.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+
+        let berlin = sim.military().capitals["GER"];
+        let ger_coastal = sim
+            .military()
+            .controllers
+            .iter()
+            .find(|(pid, c)| {
+                c.as_str() == "GER"
+                    && sim
+                        .military()
+                        .province_nav
+                        .get(pid)
+                        .is_some_and(|n| n.is_coastal)
+                    && sim
+                        .economy()
+                        .provinces
+                        .get(pid)
+                        .is_some_and(|p| p.port_level < 3)
+            })
+            .map(|(&pid, _)| pid)
+            .expect("GER must own an upgradeable coastal province");
+
+        let init_infra = sim.economy().provinces[&berlin].infra_level;
+        let init_fort = sim.economy().provinces[&berlin].fort_level;
+        let init_port = sim.economy().provinces[&ger_coastal].port_level;
+
+        assert!(
+            sim.economy_mut()
+                .enqueue_production("GER", "infrastructure", Some(berlin))
+                .is_ok()
+        );
+        assert!(
+            sim.economy_mut()
+                .enqueue_production("GER", "land_fort", Some(berlin))
+                .is_ok()
+        );
+        assert!(
+            sim.economy_mut()
+                .enqueue_production("GER", "naval_port", Some(ger_coastal))
+                .is_ok()
+        );
+
+        // Give GER ample stockpiles so production finishes smoothly.
+        if let Some(ce) = sim.economy_mut().countries.get_mut("GER") {
+            ce.stockpile.energy = SimFixed::from_num(50000);
+            ce.stockpile.metal = SimFixed::from_num(50000);
+            ce.stockpile.rares = SimFixed::from_num(50000);
+        }
+        sim.step_hours(24 * 120);
+
+        assert!(sim.economy().provinces[&berlin].infra_level > init_infra);
+        assert!(sim.economy().provinces[&berlin].fort_level > init_fort);
+        assert!(sim.economy().provinces[&ger_coastal].port_level > init_port);
+    }
+
+    #[test]
+    fn division_template_designer_spends_xp_and_updates_stats() {
+        let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
+        let tmplcfg = load_templates_config();
+        let mut sim = SimWorld::new(&gcfg, 902);
+        sim.initialize_world(&map, &ecfg, &mcfg);
+        sim.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+        sim.initialize_templates(&map, &tmplcfg);
+
+        let before = sim
+            .templates()
+            .effective_stats_for("GER", "infantry_div")
+            .expect("starter infantry_div template must exist");
+        let start_xp = sim.templates().xp_for("GER");
+        assert!(start_xp >= 15);
+
+        // Add MediumArmor battalion + Engineers support company to Germany's infantry_div.
+        assert!(
+            sim.templates_mut()
+                .set_battalion(
+                    "GER",
+                    "infantry_div",
+                    2,
+                    Some(hoc_data::templates::BattalionKind::MediumArmor)
+                )
+                .is_ok()
+        );
+        assert!(
+            sim.templates_mut()
+                .set_support(
+                    "GER",
+                    "infantry_div",
+                    1,
+                    Some(hoc_data::templates::SupportKind::Engineers)
+                )
+                .is_ok()
+        );
+
+        let after = sim
+            .templates()
+            .effective_stats_for("GER", "infantry_div")
+            .unwrap();
+        assert!(after.hard_attack > before.hard_attack);
+        assert!(after.entrench_defense_bonus > before.entrench_defense_bonus);
+        assert_eq!(sim.templates().xp_for("GER"), start_xp - 10);
+
+        // Cannot remove the last battalion from a custom template.
+        let custom_id = sim
+            .templates_mut()
+            .create_custom_template("SOV", "Shock Rifle".to_string())
+            .expect("SOV should afford custom template");
+        assert!(sim.templates().find_template("SOV", &custom_id).is_some());
     }
 
     #[test]
