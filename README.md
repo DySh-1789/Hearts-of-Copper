@@ -31,7 +31,7 @@ cargo run -p hoc_client
 cargo run -p hoc_tools
 ```
 
-Сборки под Windows автоматически собираются в GitHub Actions (`.github/workflows/ci.yml`) и выкладываются артефактом `hearts-of-copper-windows`.
+Сборки под Windows автоматически собираются в GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)), выкладываются артефактом `hearts-of-copper-windows` и публикуются в **GitHub Releases** (тег `dev-latest` обновляется при каждом пуше в `main`, постоянные релизы — при пуше тегов `v*`).
 
 ## Лицензии
 
