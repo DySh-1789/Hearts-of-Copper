@@ -15,6 +15,7 @@ use hoc_data::config::GameConfig;
 use hoc_data::diplomacy::DiplomacyConfig;
 use hoc_data::economy::EconomyConfig;
 use hoc_data::events::EventsConfig;
+use hoc_data::generals::GeneralsConfig;
 use hoc_data::military::MilitaryConfig;
 use hoc_data::tech::TechConfig;
 use hoc_sim::{
@@ -29,6 +30,24 @@ use map::{MapState, WorldMapAsset, WorldMapMaterial};
 pub const SAVES_DIR: &str = "saves";
 pub const QUICKSAVE_SLOT: &str = "quicksave";
 pub const AUTOSAVE_SLOT: &str = "autosave";
+
+/// Top-level client screen separating live-map main menu, country selection, and active play.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppScreen {
+    #[default]
+    MainMenu,
+    CountrySelect,
+    Playing,
+}
+
+/// Interactive map click mode for binding army frontlines or offensive plan goals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MapOrderMode {
+    #[default]
+    Normal,
+    PickFrontline(u64),
+    PickGoal(u64),
+}
 
 /// Bevy asset wrapper for `assets/data/game_config.ron` with hot-reload support.
 #[derive(Asset, TypePath, Debug, Clone, Deserialize)]
@@ -65,6 +84,11 @@ pub struct TechConfigAsset(pub TechConfig);
 #[serde(transparent)]
 pub struct AiConfigAsset(pub AiConfig);
 
+/// Bevy asset wrapper for `assets/data/generals_config.ron`.
+#[derive(Asset, TypePath, Debug, Clone, Deserialize)]
+#[serde(transparent)]
+pub struct GeneralsConfigAsset(pub GeneralsConfig);
+
 #[derive(Resource)]
 pub struct ConfigHandle(pub Handle<GameConfigAsset>);
 
@@ -87,15 +111,19 @@ pub struct TechConfigFallback(pub TechConfig);
 pub struct AiConfigFallback(pub AiConfig);
 
 #[derive(Resource)]
+pub struct GeneralsConfigFallback(pub GeneralsConfig);
+
+#[derive(Resource)]
 pub struct SimResource(pub SimWorld);
 
 #[derive(Resource, Default)]
 pub struct InspectorOpen(pub bool);
 
-/// Interactive UI panel toggles and draft form values for economy/production/trade/army/stage5-7.
+/// Interactive UI panel toggles and draft form values across Stages 3-8.
 #[derive(Resource)]
 pub struct UiState {
     pub player_tag: String,
+    pub country_select_tag: String,
     pub show_econ: bool,
     pub show_prod: bool,
     pub show_trade: bool,
@@ -105,6 +133,9 @@ pub struct UiState {
     pub show_events: bool,
     pub show_saves: bool,
     pub selected_divs: Vec<u64>,
+    pub selected_army_id: Option<u64>,
+    pub general_picker_army: Option<u64>,
+    pub order_mode: MapOrderMode,
     pub draft_consumer: u8,
     pub draft_production: u8,
     pub draft_supplies: u8,
@@ -127,6 +158,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             player_tag: "GER".to_string(),
+            country_select_tag: "GER".to_string(),
             show_econ: false,
             show_prod: false,
             show_trade: false,
@@ -136,6 +168,9 @@ impl Default for UiState {
             show_events: false,
             show_saves: false,
             selected_divs: Vec::new(),
+            selected_army_id: None,
+            general_picker_army: None,
+            order_mode: MapOrderMode::Normal,
             draft_consumer: 24,
             draft_production: 56,
             draft_supplies: 20,
@@ -237,6 +272,46 @@ pub fn delete_saved_slot(loc: &LocResource, ui_state: &mut UiState, path: &std::
     }
 }
 
+/// Returns the most recently modified `.hoc` save inside `./saves/` for the Continue button.
+pub fn latest_save_file() -> Option<SaveMetadata> {
+    list_save_files(std::path::Path::new(SAVES_DIR))
+        .into_iter()
+        .max_by_key(|m| (m.modified_unix_secs, m.slot.clone()))
+}
+
+/// Starts (or switches to) a campaign as `tag`, pausing cleanly and resetting transient selections.
+pub fn start_campaign_as(
+    tag: &str,
+    sim: &mut SimWorld,
+    ui_state: &mut UiState,
+    map_state: Option<&mut MapState>,
+    camera_tf: Option<&mut Transform>,
+) {
+    ui_state.player_tag = tag.to_string();
+    ui_state.country_select_tag = tag.to_string();
+    ui_state.synced_tag.clear();
+    ui_state.selected_divs.clear();
+    ui_state.selected_army_id = sim.command().army_in_slot(tag, 1).map(|a| a.id);
+    ui_state.general_picker_army = None;
+    ui_state.order_mode = MapOrderMode::Normal;
+    ui_state.show_saves = false;
+    sim.set_player_tag(tag);
+    sim.clock_mut().paused = true;
+    let cap_pid = sim.military().capitals.get(tag).copied();
+    if let Some(ms) = map_state {
+        ms.dirty_lut = true;
+        ms.selected = cap_pid;
+        if let Some(pid) = cap_pid
+            && let Some(prov) = ms.data.provinces.get((pid - 1) as usize)
+            && let Some(tf) = camera_tf
+        {
+            let target = ms.centroid_to_world(prov.centroid, 0.0);
+            tf.translation.x = target.x;
+            tf.translation.y = target.y;
+        }
+    }
+}
+
 #[derive(Resource)]
 struct SimTickTimer(Timer);
 
@@ -267,6 +342,9 @@ fn main() {
             .expect("default tech_config.ron must be valid");
     let default_ai = AiConfig::from_ron_str(include_str!("../../../assets/data/ai_config.ron"))
         .expect("default ai_config.ron must be valid");
+    let default_gen =
+        GeneralsConfig::from_ron_str(include_str!("../../../assets/data/generals_config.ron"))
+            .expect("default generals_config.ron must be valid");
     let sim = SimWorld::new(&default_cfg, 1936);
 
     let mut app = App::new();
@@ -287,11 +365,13 @@ fn main() {
             RonAssetPlugin::<EventsConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<TechConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<AiConfigAsset>::new(&["ron"]),
+            RonAssetPlugin::<GeneralsConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<WorldMapAsset>::new(&["ron"]),
             Material2dPlugin::<WorldMapMaterial>::default(),
             EguiPlugin::default(),
             WorldInspectorPlugin::new().run_if(inspector_is_open),
         ))
+        .init_resource::<AppScreen>()
         .init_resource::<LocResource>()
         .init_resource::<InspectorOpen>()
         .init_resource::<UiState>()
@@ -302,6 +382,7 @@ fn main() {
         .insert_resource(EvConfigFallback(default_ev))
         .insert_resource(TechConfigFallback(default_tech))
         .insert_resource(AiConfigFallback(default_ai))
+        .insert_resource(GeneralsConfigFallback(default_gen))
         .insert_resource(SimResource(sim))
         .add_systems(Startup, (setup_system, map::load_map_assets))
         .add_systems(
@@ -352,11 +433,19 @@ fn toggle_inspector_system(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<In
 fn utility_hotkeys_system(
     keys: Res<ButtonInput<KeyCode>>,
     mut contexts: EguiContexts,
+    screen: Res<AppScreen>,
     mut sim: ResMut<SimResource>,
     loc: Res<LocResource>,
     mut ui_state: ResMut<UiState>,
     mut map_state: Option<ResMut<MapState>>,
 ) {
+    if *screen != AppScreen::Playing {
+        if keys.just_pressed(KeyCode::Escape) && ui_state.show_saves {
+            ui_state.show_saves = false;
+        }
+        return;
+    }
+
     let egui_wants_kb = contexts
         .ctx_mut()
         .map(|c| c.egui_wants_keyboard_input())
@@ -382,6 +471,65 @@ fn utility_hotkeys_system(
         return;
     }
 
+    // Army control groups: Ctrl+1..9 assigns selected divisions (or creates army); Alt+1..9 recalls.
+    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    if ctrl || alt {
+        let digits = [
+            (KeyCode::Digit1, 1u8),
+            (KeyCode::Digit2, 2u8),
+            (KeyCode::Digit3, 3u8),
+            (KeyCode::Digit4, 4u8),
+            (KeyCode::Digit5, 5u8),
+            (KeyCode::Digit6, 6u8),
+            (KeyCode::Digit7, 7u8),
+            (KeyCode::Digit8, 8u8),
+            (KeyCode::Digit9, 9u8),
+        ];
+        for (kc, slot) in digits {
+            if !keys.just_pressed(kc) {
+                continue;
+            }
+            let ptag = ui_state.player_tag.clone();
+            if ctrl {
+                if !ui_state.selected_divs.is_empty() {
+                    let div_ids = ui_state.selected_divs.clone();
+                    let target_army_id = if let Some(existing_id) =
+                        sim.0.command().army_in_slot(&ptag, slot).map(|a| a.id)
+                    {
+                        sim.0.command_mut().assign_divisions(existing_id, &div_ids);
+                        existing_id
+                    } else {
+                        let aid = sim.0.command_mut().create_army(&ptag, &div_ids, None);
+                        sim.0.command_mut().set_group_slot(aid, Some(slot));
+                        aid
+                    };
+                    ui_state.selected_army_id = Some(target_army_id);
+                    ui_state.last_status =
+                        Some(format!("{}: [{slot}]", loc.0.t("army-group-bound")));
+                } else if let Some(army_id) =
+                    sim.0.command().army_in_slot(&ptag, slot).map(|a| a.id)
+                {
+                    ui_state.selected_army_id = Some(army_id);
+                    ui_state.selected_divs = sim.0.command().armies[&army_id]
+                        .division_ids
+                        .iter()
+                        .copied()
+                        .collect();
+                }
+            } else if alt
+                && let Some(army_id) = sim.0.command().army_in_slot(&ptag, slot).map(|a| a.id)
+            {
+                ui_state.selected_army_id = Some(army_id);
+                ui_state.selected_divs = sim.0.command().armies[&army_id]
+                    .division_ids
+                    .iter()
+                    .copied()
+                    .collect();
+            }
+        }
+    }
+
     if keys.just_pressed(KeyCode::Space) {
         let paused = sim.0.clock().paused;
         sim.0.clock_mut().paused = !paused;
@@ -395,7 +543,11 @@ fn utility_hotkeys_system(
         sim.0.clock_mut().speed = hoc_sim::GameSpeed::new(lvl);
     }
     if keys.just_pressed(KeyCode::Escape) {
-        if ui_state.show_saves {
+        if ui_state.order_mode != MapOrderMode::Normal {
+            ui_state.order_mode = MapOrderMode::Normal;
+        } else if ui_state.general_picker_army.is_some() {
+            ui_state.general_picker_army = None;
+        } else if ui_state.show_saves {
             ui_state.show_saves = false;
         } else if ui_state.show_events {
             ui_state.show_events = false;
@@ -413,6 +565,7 @@ fn utility_hotkeys_system(
             ui_state.show_econ = false;
         } else if !ui_state.selected_divs.is_empty() {
             ui_state.selected_divs.clear();
+            ui_state.selected_army_id = None;
         } else if let Some(ms) = map_state.as_deref_mut() {
             ms.selected = None;
         }
@@ -421,13 +574,14 @@ fn utility_hotkeys_system(
 
 fn advance_sim_system(
     time: Res<Time>,
+    screen: Res<AppScreen>,
     mut timer: ResMut<SimTickTimer>,
     mut sim: ResMut<SimResource>,
     loc: Res<LocResource>,
     mut ui_state: ResMut<UiState>,
     map_state: Option<Res<MapState>>,
 ) {
-    if sim.0.clock().paused {
+    if *screen != AppScreen::Playing || sim.0.clock().paused {
         return;
     }
     if timer.0.tick(time.delta()).just_finished() {

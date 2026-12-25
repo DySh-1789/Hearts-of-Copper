@@ -696,6 +696,32 @@ impl MilitaryState {
         diplomacy: Option<&crate::diplomacy::DiplomacyState>,
         tech_mods: &BTreeMap<String, crate::tech::TechModifiers>,
     ) {
+        let empty = BTreeMap::new();
+        let mut ignored = BTreeSet::new();
+        self.step_hour_with_command(
+            clock,
+            graph,
+            economy,
+            rng,
+            diplomacy,
+            tech_mods,
+            &empty,
+            &mut ignored,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_hour_with_command(
+        &mut self,
+        clock: &SimClock,
+        graph: &ProvinceGraph,
+        economy: &mut EconomyState,
+        rng: &mut SimRng,
+        diplomacy: Option<&crate::diplomacy::DiplomacyState>,
+        tech_mods: &BTreeMap<String, crate::tech::TechModifiers>,
+        cmd_bonuses: &BTreeMap<u64, crate::command::DivisionCommandBonus>,
+        active_battle_divs: &mut BTreeSet<u64>,
+    ) {
         let Some(cfg) = self.config.clone() else {
             return;
         };
@@ -875,14 +901,12 @@ impl MilitaryState {
             } else {
                 SimFixed::from_num(1) / 2
             };
+            let cmd_spd = cmd_bonuses.get(&div_id).map(|b| b.speed_pct).unwrap_or(0);
+            let total_spd = div_tech.speed_bonus_pct.saturating_add(cmd_spd);
             let req = if div_snap.move_required_hours > SimFixed::ZERO {
                 div_snap.move_required_hours
             } else {
-                self.move_hours_for_step_with_tech(
-                    next_pid,
-                    &div_snap.unit_type,
-                    div_tech.speed_bonus_pct,
-                )
+                self.move_hours_for_step_with_tech(next_pid, &div_snap.unit_type, total_spd)
             };
             let new_progress = div_snap.move_progress_hours + step_progress;
 
@@ -890,13 +914,7 @@ impl MilitaryState {
                 let next_step_req = div_snap
                     .path
                     .get(1)
-                    .map(|&p| {
-                        self.move_hours_for_step_with_tech(
-                            p,
-                            &div_snap.unit_type,
-                            div_tech.speed_bonus_pct,
-                        )
-                    })
+                    .map(|&p| self.move_hours_for_step_with_tech(p, &div_snap.unit_type, total_spd))
                     .unwrap_or(SimFixed::ZERO);
 
                 let embarked = next_kind == ProvinceKind::Sea;
@@ -940,7 +958,15 @@ impl MilitaryState {
         // 4. Resolve active battles deterministically in ascending province_id order.
         let battle_pids: Vec<u32> = self.battles.keys().copied().collect();
         for pid in battle_pids {
-            let (captured, coastal) = self.resolve_battle_hour(pid, &cfg, graph, rng, tech_mods);
+            let (captured, coastal) = self.resolve_battle_hour(
+                pid,
+                &cfg,
+                graph,
+                rng,
+                tech_mods,
+                cmd_bonuses,
+                active_battle_divs,
+            );
             if captured {
                 need_supply_recompute = true;
                 if coastal {
@@ -973,6 +999,7 @@ impl MilitaryState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_battle_hour(
         &mut self,
         pid: u32,
@@ -980,6 +1007,8 @@ impl MilitaryState {
         graph: &ProvinceGraph,
         rng: &mut SimRng,
         tech_mods: &BTreeMap<String, crate::tech::TechModifiers>,
+        cmd_bonuses: &BTreeMap<u64, crate::command::DivisionCommandBonus>,
+        active_battle_divs: &mut BTreeSet<u64>,
     ) -> (bool, bool) {
         let Some(mut battle) = self.battles.remove(&pid) else {
             return (false, false);
@@ -1034,6 +1063,7 @@ impl MilitaryState {
 
         let mut total_atk = SimFixed::ZERO;
         for &id in &battle.attacker_ids {
+            active_battle_divs.insert(id);
             if let Some(d) = self.divisions.get(&id)
                 && let Some(ut) = cfg.unit_type(&d.unit_type)
             {
@@ -1044,8 +1074,13 @@ impl MilitaryState {
                     + SimFixed::from_num(ut.hard_attack) * SimFixed::from_num(def_armor_pct))
                     / 100;
                 let tm = tech_mods.get(&d.owner_tag).copied().unwrap_or_default();
+                let cb = cmd_bonuses.get(&id).copied().unwrap_or_default();
                 let mut power = blended * str_ratio * SimFixed::from_num(tmod.attack_pct) / 100;
-                power = power * SimFixed::from_num(100 + u32::from(tm.attack_bonus_pct)) / 100;
+                let atk_bonus_pct = 100u32
+                    + u32::from(tm.attack_bonus_pct)
+                    + u32::from(cb.attack_pct)
+                    + u32::from(cb.planning_pct);
+                power = power * SimFixed::from_num(atk_bonus_pct) / 100;
                 if battle.is_amphibious {
                     power = power * SimFixed::from_num(cfg.amphibious_attack_pct) / 100;
                 }
@@ -1058,6 +1093,7 @@ impl MilitaryState {
 
         let mut total_def = SimFixed::ZERO;
         for &id in &battle.defender_ids {
+            active_battle_divs.insert(id);
             if let Some(d) = self.divisions.get(&id)
                 && let Some(ut) = cfg.unit_type(&d.unit_type)
             {
@@ -1067,11 +1103,14 @@ impl MilitaryState {
                 let armor_pressure =
                     SimFixed::from_num(100) - SimFixed::from_num(atk_armor_pct / 4);
                 let tm = tech_mods.get(&d.owner_tag).copied().unwrap_or_default();
+                let cb = cmd_bonuses.get(&id).copied().unwrap_or_default();
                 let mut power = SimFixed::from_num(ut.defense)
                     * str_ratio
                     * SimFixed::from_num(tmod.defense_pct)
                     / 100;
-                power = power * SimFixed::from_num(100 + u32::from(tm.defense_bonus_pct)) / 100;
+                let def_bonus_pct =
+                    100u32 + u32::from(tm.defense_bonus_pct) + u32::from(cb.defense_pct);
+                power = power * SimFixed::from_num(def_bonus_pct) / 100;
                 power = power * armor_pressure / 100;
                 let entr_mult = SimFixed::from_num(100) + d.entrenchment * 3;
                 power = power * entr_mult / 100;
@@ -1219,24 +1258,31 @@ impl MilitaryState {
 }
 
 /// Fixed-order ECS system running every simulation hour after `daily_economy_system`.
+#[allow(clippy::too_many_arguments)]
 pub fn hourly_military_system(
     clock: Res<SimClock>,
     graph: Res<ProvinceGraph>,
     diplomacy: Res<crate::diplomacy::DiplomacyState>,
     tech: Res<crate::tech::TechState>,
+    mut command: ResMut<crate::command::CommandState>,
     mut economy: ResMut<EconomyState>,
     mut military: ResMut<MilitaryState>,
     mut rng: ResMut<SimRng>,
 ) {
     let mods = tech.all_modifiers();
-    military.step_hour_with_context(
+    let cmd_bonuses = command.build_division_bonuses(&military);
+    let mut active_battle_divs = BTreeSet::new();
+    military.step_hour_with_command(
         &clock,
         &graph,
         &mut economy,
         &mut rng,
         Some(&diplomacy),
         &mods,
+        &cmd_bonuses,
+        &mut active_battle_divs,
     );
+    command.award_battle_xp(&active_battle_divs, 2);
 }
 
 #[cfg(test)]

@@ -18,8 +18,9 @@ use hoc_sim::{DiplomacyState, EconomyState, MilitaryState, SimFixed};
 use serde::Deserialize;
 
 use crate::{
-    AiConfigFallback, DipConfigFallback, EconConfigFallback, EvConfigFallback, MilConfigFallback,
-    SimResource, TechConfigFallback, UiState,
+    AiConfigFallback, AppScreen, DipConfigFallback, EconConfigFallback, EvConfigFallback,
+    GeneralsConfigFallback, MapOrderMode, MilConfigFallback, SimResource, TechConfigFallback,
+    UiState,
 };
 
 /// Embedded shader handle so `hoc_client.exe` works standalone without `assets/shaders/`.
@@ -132,6 +133,8 @@ pub struct MapState {
     pub last_econ_day: u64,
     pub last_control_rev: u64,
     pub right_press_pos: Option<Vec2>,
+    pub drag_box_start: Option<Vec2>,
+    pub drag_box_current: Option<Vec2>,
 }
 
 impl MapState {
@@ -230,6 +233,7 @@ pub fn initialize_map_when_ready(
     ev_cfg: Res<EvConfigFallback>,
     tech_cfg: Res<TechConfigFallback>,
     ai_cfg: Res<AiConfigFallback>,
+    gen_cfg: Res<GeneralsConfigFallback>,
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<WorldMapMaterial>>,
@@ -325,11 +329,12 @@ pub fn initialize_map_when_ready(
     id_image.sampler = ImageSampler::nearest();
     let id_handle = images.add(id_image);
 
-    // Initialize deterministic graph + economy + military + Stage 5/6 systems in the headless simulation.
+    // Initialize deterministic graph + economy + military + Stage 5/6/8 systems in the headless simulation.
     sim.0.initialize_world(&data, &econ_cfg.0, &mil_cfg.0);
     sim.0
         .initialize_stage5(&data, &dip_cfg.0, &ev_cfg.0, &tech_cfg.0);
     sim.0.initialize_ai(&ai_cfg.0);
+    sim.0.initialize_command(&data, &gen_cfg.0);
 
     let lut_width = 256u32;
     let lut_height = 64u32;
@@ -427,6 +432,8 @@ pub fn initialize_map_when_ready(
         last_econ_day: 0,
         last_control_rev: rev,
         right_press_pos: None,
+        drag_box_start: None,
+        drag_box_current: None,
     });
     commands.remove_resource::<PendingMapAssets>();
 }
@@ -509,15 +516,26 @@ pub fn map_camera_system(
     tf.translation.y = tf.translation.y.clamp(-size.y * 0.48, size.y * 0.48);
 }
 
-/// Switches map modes via number keys `1`..=`5`.
+/// Switches map modes via number keys `1`..=`5` (ignored when Ctrl/Alt is held for army groups).
 pub fn map_mode_hotkeys_system(
     keys: Res<ButtonInput<KeyCode>>,
+    screen: Res<AppScreen>,
     mut contexts: EguiContexts,
     map_state: Option<ResMut<MapState>>,
 ) {
+    if *screen != AppScreen::Playing {
+        return;
+    }
     let Some(mut state) = map_state else {
         return;
     };
+    if keys.pressed(KeyCode::ControlLeft)
+        || keys.pressed(KeyCode::ControlRight)
+        || keys.pressed(KeyCode::AltLeft)
+        || keys.pressed(KeyCode::AltRight)
+    {
+        return;
+    }
     if contexts
         .ctx_mut()
         .map(|c| c.egui_wants_keyboard_input())
@@ -538,11 +556,13 @@ pub fn map_mode_hotkeys_system(
     }
 }
 
-/// Updates hovered/selected province IDs from the cursor and syncs LUT + shader uniforms.
+/// Updates hovered/selected province IDs, handles CountrySelect & frontline pick clicks,
+/// LKM drag-box unit selection, PKM march orders, and syncs LUT + shader uniforms.
 #[allow(clippy::too_many_arguments)]
 pub fn map_pick_and_sync_system(
     windows: Query<&Window>,
     camera_q: Query<(&Camera, &GlobalTransform, &Projection), With<Camera2d>>,
+    screen: Res<AppScreen>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut contexts: EguiContexts,
@@ -564,15 +584,24 @@ pub fn map_pick_and_sync_system(
         .map(|c| c.egui_wants_pointer_input())
         .unwrap_or(false);
 
-    // Prune any selected divisions that were destroyed in combat or attrition.
+    // Prune any selected divisions or armies that no longer exist.
     {
         let mil = sim.0.military();
         ui_state
             .selected_divs
             .retain(|id| mil.divisions.contains_key(id));
     }
+    if let Some(aid) = ui_state.selected_army_id
+        && !sim.0.command().armies.contains_key(&aid)
+    {
+        ui_state.selected_army_id = None;
+    }
 
-    if !egui_wants_pointer
+    if *screen == AppScreen::MainMenu {
+        state.drag_box_start = None;
+        state.drag_box_current = None;
+        state.hovered = None;
+    } else if !egui_wants_pointer
         && let Ok(window) = windows.single()
         && let Some(cursor_pos) = window.cursor_position()
         && let Ok(world_pos) = camera.viewport_to_world_2d(cam_tf, cursor_pos)
@@ -580,61 +609,187 @@ pub fn map_pick_and_sync_system(
         let hit = state.pick_world(world_pos);
         state.hovered = hit;
 
-        if mouse_buttons.just_pressed(MouseButton::Left) {
-            state.selected = hit;
-            let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-            if let Some(pid) = hit {
-                let friendly_ids: Vec<u64> = sim
-                    .0
-                    .military()
-                    .divisions_in_province(pid)
-                    .into_iter()
-                    .filter(|d| d.owner_tag == ui_state.player_tag)
-                    .map(|d| d.id)
-                    .collect();
-                if shift {
-                    for id in friendly_ids {
-                        if !ui_state.selected_divs.contains(&id) {
-                            ui_state.selected_divs.push(id);
-                        }
-                    }
-                } else {
-                    ui_state.selected_divs = friendly_ids;
-                }
-            } else if !shift {
-                ui_state.selected_divs.clear();
-            }
-            if state.mode == MapMode::Diplomacy {
+        if *screen == AppScreen::CountrySelect {
+            state.drag_box_start = None;
+            state.drag_box_current = None;
+            if mouse_buttons.just_pressed(MouseButton::Left)
+                && let Some(pid) = hit
+                && let Some(prov) = state.data.provinces.get((pid - 1) as usize)
+                && let Some(tag) = prov.owner_tag.clone()
+            {
+                ui_state.country_select_tag = tag;
+                state.selected = Some(pid);
                 state.dirty_lut = true;
             }
-        }
+        } else {
+            // Active gameplay (`AppScreen::Playing`).
+            match ui_state.order_mode {
+                MapOrderMode::PickFrontline(army_id) => {
+                    state.drag_box_start = None;
+                    state.drag_box_current = None;
+                    if mouse_buttons.just_pressed(MouseButton::Left)
+                        && let Some(pid) = hit
+                    {
+                        let ctrl = sim.0.military().controllers.get(&pid).cloned().or_else(|| {
+                            state
+                                .data
+                                .provinces
+                                .get((pid - 1) as usize)
+                                .and_then(|p| p.owner_tag.clone())
+                        });
+                        if let Some(enemy_tag) = ctrl
+                            && enemy_tag != ui_state.player_tag
+                        {
+                            let cnt = sim.0.set_army_frontline(army_id, Some(enemy_tag.clone()));
+                            ui_state.last_status = Some(format!(
+                                "{}: {enemy_tag} ({cnt})",
+                                loc.0.t("army-front-set")
+                            ));
+                        } else {
+                            sim.0.set_army_frontline(army_id, None);
+                        }
+                        ui_state.order_mode = MapOrderMode::Normal;
+                    }
+                }
+                MapOrderMode::PickGoal(army_id) => {
+                    state.drag_box_start = None;
+                    state.drag_box_current = None;
+                    if mouse_buttons.just_pressed(MouseButton::Left)
+                        && let Some(pid) = hit
+                        && let Some(prov) = state.data.provinces.get((pid - 1) as usize)
+                        && prov.kind == ProvinceKind::Land
+                    {
+                        sim.0.command_mut().set_offensive_goal(army_id, Some(pid));
+                        ui_state.last_status =
+                            Some(format!("{}: {}", loc.0.t("army-goal-set"), prov.name));
+                        ui_state.order_mode = MapOrderMode::Normal;
+                    }
+                }
+                MapOrderMode::Normal => {
+                    if mouse_buttons.just_pressed(MouseButton::Left) {
+                        state.drag_box_start = Some(cursor_pos);
+                        state.drag_box_current = Some(cursor_pos);
+                    }
+                    if mouse_buttons.pressed(MouseButton::Left) && state.drag_box_start.is_some() {
+                        state.drag_box_current = Some(cursor_pos);
+                    }
+                    if mouse_buttons.just_released(MouseButton::Left)
+                        && let Some(start_pos) = state.drag_box_start.take()
+                    {
+                        state.drag_box_current = None;
+                        let shift =
+                            keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+                        if start_pos.distance(cursor_pos) > 8.0 {
+                            let min_x = start_pos.x.min(cursor_pos.x);
+                            let max_x = start_pos.x.max(cursor_pos.x);
+                            let min_y = start_pos.y.min(cursor_pos.y);
+                            let max_y = start_pos.y.max(cursor_pos.y);
+                            let ref_x = cam_tf.translation().x;
+                            let mut boxed_ids = Vec::new();
+                            for div in sim.0.military().divisions.values() {
+                                if div.owner_tag != ui_state.player_tag {
+                                    continue;
+                                }
+                                let Some(prov) =
+                                    state.data.provinces.get((div.province_id - 1) as usize)
+                                else {
+                                    continue;
+                                };
+                                let world = state.centroid_to_world(prov.centroid, ref_x);
+                                if let Ok(vp) = camera.world_to_viewport(cam_tf, world.extend(0.0))
+                                    && vp.x >= min_x
+                                    && vp.x <= max_x
+                                    && vp.y >= min_y
+                                    && vp.y <= max_y
+                                {
+                                    boxed_ids.push(div.id);
+                                }
+                            }
+                            if shift {
+                                for id in boxed_ids {
+                                    if !ui_state.selected_divs.contains(&id) {
+                                        ui_state.selected_divs.push(id);
+                                    }
+                                }
+                            } else {
+                                ui_state.selected_divs = boxed_ids;
+                            }
+                            ui_state.selected_army_id =
+                                ui_state.selected_divs.first().and_then(|id| {
+                                    sim.0.command().army_for_division(*id).map(|a| a.id)
+                                });
+                        } else {
+                            state.selected = hit;
+                            if let Some(pid) = hit {
+                                let friendly_ids: Vec<u64> = sim
+                                    .0
+                                    .military()
+                                    .divisions_in_province(pid)
+                                    .into_iter()
+                                    .filter(|d| d.owner_tag == ui_state.player_tag)
+                                    .map(|d| d.id)
+                                    .collect();
+                                if shift {
+                                    for id in friendly_ids {
+                                        if !ui_state.selected_divs.contains(&id) {
+                                            ui_state.selected_divs.push(id);
+                                        }
+                                    }
+                                } else {
+                                    ui_state.selected_divs = friendly_ids;
+                                }
+                                ui_state.selected_army_id =
+                                    ui_state.selected_divs.first().and_then(|id| {
+                                        sim.0.command().army_for_division(*id).map(|a| a.id)
+                                    });
+                            } else if !shift {
+                                ui_state.selected_divs.clear();
+                                ui_state.selected_army_id = None;
+                            }
+                            if state.mode == MapMode::Diplomacy {
+                                state.dirty_lut = true;
+                            }
+                        }
+                    }
+                }
+            }
 
-        if mouse_buttons.just_pressed(MouseButton::Right) {
-            state.right_press_pos = Some(cursor_pos);
-        }
-        if mouse_buttons.just_released(MouseButton::Right)
-            && let Some(press_pos) = state.right_press_pos.take()
-            && press_pos.distance(cursor_pos) < 6.0
-            && !ui_state.selected_divs.is_empty()
-            && let Some(dest_pid) = hit
-        {
-            let count = sim.0.order_move(&ui_state.selected_divs, dest_pid);
-            let pname = state
-                .data
-                .provinces
-                .get((dest_pid - 1) as usize)
-                .map(|p| p.name.as_str())
-                .unwrap_or("?");
-            if count > 0 {
-                ui_state.last_status = Some(format!("-> {pname} ({count})"));
-            } else {
-                ui_state.last_status = Some(format!("{}: {pname}", loc.0.t("status-move-blocked")));
+            if mouse_buttons.just_pressed(MouseButton::Right) {
+                state.right_press_pos = Some(cursor_pos);
+            }
+            if mouse_buttons.just_released(MouseButton::Right)
+                && let Some(press_pos) = state.right_press_pos.take()
+                && press_pos.distance(cursor_pos) < 6.0
+            {
+                if ui_state.order_mode != MapOrderMode::Normal {
+                    ui_state.order_mode = MapOrderMode::Normal;
+                } else if !ui_state.selected_divs.is_empty()
+                    && let Some(dest_pid) = hit
+                {
+                    let count = sim.0.order_move(&ui_state.selected_divs, dest_pid);
+                    let pname = state
+                        .data
+                        .provinces
+                        .get((dest_pid - 1) as usize)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("?");
+                    if count > 0 {
+                        ui_state.last_status = Some(format!("-> {pname} ({count})"));
+                    } else {
+                        ui_state.last_status =
+                            Some(format!("{}: {pname}", loc.0.t("status-move-blocked")));
+                    }
+                }
             }
         }
     } else {
         state.hovered = None;
         if !mouse_buttons.pressed(MouseButton::Right) {
             state.right_press_pos = None;
+        }
+        if !mouse_buttons.pressed(MouseButton::Left) {
+            state.drag_box_start = None;
+            state.drag_box_current = None;
         }
     }
 

@@ -4,16 +4,22 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use hoc_data::map::ProvinceKind;
 use hoc_data::tech::{TechBranch, TechEffect};
-use hoc_sim::{Division, GameSpeed, PopStratum, ResourceKind};
+use hoc_sim::{
+    Division, GameSpeed, MAX_ARMY_DIVISIONS, MAX_PLANNING_BONUS, PopStratum, ResourceKind,
+};
 
 use crate::loc::LocResource;
 use crate::map::{MapMode, MapState};
 use crate::theme::{self, palette};
-use crate::{InspectorOpen, SimResource, UiState};
+use crate::{AppScreen, InspectorOpen, MapOrderMode, SimResource, UiState};
 
 const PLAYABLE_TAGS: [&str; 16] = [
     "GER", "SOV", "ENG", "FRA", "ITA", "USA", "JAP", "CHI", "MAN", "MEN", "GXC", "SHX", "PRC",
     "XSM", "YUN", "SIK",
+];
+
+const QUICK_SELECT_TAGS: [&str; 10] = [
+    "GER", "SOV", "ENG", "FRA", "ITA", "USA", "JAP", "CHI", "MAN", "PRC",
 ];
 
 fn res_label(kind: ResourceKind, loc: &LocResource) -> String {
@@ -26,11 +32,12 @@ fn res_label(kind: ResourceKind, loc: &LocResource) -> String {
     }
 }
 
-/// Draws map-space country labels, unit counters, movement arrows, the copper war-room HUD bar,
-/// management windows, map mode pills, and province card via `bevy_egui`.
+/// Draws main menu, interactive country select, map-space country labels, frontline plans,
+/// unit counters, drag selection marquee, copper war-room HUD, and bottom army bar.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_hud_system(
     mut contexts: EguiContexts,
+    mut screen: ResMut<AppScreen>,
     mut sim: ResMut<SimResource>,
     mut loc: ResMut<LocResource>,
     mut inspector: ResMut<InspectorOpen>,
@@ -53,6 +60,64 @@ pub fn draw_hud_system(
             .max_rect(ctx.viewport_rect()),
     );
 
+    let Some(state_ref) = map_state.as_deref() else {
+        egui::Window::new(loc.0.t("game-title"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(loc.0.t("map-loading"));
+            });
+        return Ok(());
+    };
+
+    // Draw cartographic country labels on every screen so the live map feels alive.
+    if let Ok((camera, cam_gtf, proj, _)) = camera_q.single() {
+        let cam_scale = match proj {
+            Projection::Orthographic(o) => o.scale,
+            _ => 1.0,
+        };
+        let painter = viewport_ui.painter();
+        draw_country_labels(painter, camera, cam_gtf, cam_scale, state_ref);
+        if *screen == AppScreen::Playing {
+            draw_command_overlay(painter, camera, cam_gtf, state_ref, &sim, &ui_state);
+            draw_military_map_overlay(painter, camera, cam_gtf, state_ref, &sim, &loc, &ui_state);
+            draw_drag_box_marquee(painter, state_ref);
+        }
+    }
+
+    if *screen == AppScreen::MainMenu {
+        let state = map_state.as_deref_mut().unwrap();
+        draw_main_menu(ctx, &mut screen, &mut sim, &mut loc, &mut ui_state, state);
+        return Ok(());
+    }
+
+    if *screen == AppScreen::CountrySelect {
+        let mut launch_tag: Option<String> = None;
+        let state = map_state.as_deref().unwrap();
+        draw_country_select(
+            ctx,
+            &mut screen,
+            &sim,
+            &mut loc,
+            &mut ui_state,
+            state,
+            &mut launch_tag,
+        );
+        if let Some(tag) = launch_tag {
+            let mut cam_tf = camera_q.single_mut().ok().map(|(_, _, _, tf)| tf);
+            crate::start_campaign_as(
+                &tag,
+                &mut sim.0,
+                &mut ui_state,
+                map_state.as_deref_mut(),
+                cam_tf.as_deref_mut(),
+            );
+            *screen = AppScreen::Playing;
+        }
+        return Ok(());
+    }
+
     // Sync slider drafts, active SimPlayerTag, and clear stale selections on country switch.
     if ui_state.synced_tag != ui_state.player_tag
         && let Some(ce) = sim.0.economy().countries.get(&ui_state.player_tag)
@@ -62,21 +127,9 @@ pub fn draw_hud_system(
         ui_state.draft_supplies = ce.supplies_share_pct;
         ui_state.selected_divs.clear();
         let new_tag = ui_state.player_tag.clone();
+        ui_state.selected_army_id = sim.0.command().army_in_slot(&new_tag, 1).map(|a| a.id);
         ui_state.synced_tag = new_tag.clone();
         sim.0.set_player_tag(&new_tag);
-    }
-
-    // Draw cartographic country labels, movement arrows, and NATO counters beneath HUD panels.
-    if let Some(state) = map_state.as_deref()
-        && let Ok((camera, cam_gtf, proj, _)) = camera_q.single()
-    {
-        let cam_scale = match proj {
-            Projection::Orthographic(o) => o.scale,
-            _ => 1.0,
-        };
-        let painter = viewport_ui.painter();
-        draw_country_labels(painter, camera, cam_gtf, cam_scale, state);
-        draw_military_map_overlay(painter, camera, cam_gtf, state, &sim, &loc, &ui_state);
     }
 
     egui::Panel::top("hoc_top_bar")
@@ -261,6 +314,12 @@ pub fn draw_hud_system(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
+                            if ui.small_button(loc.0.t("menu-return")).clicked() {
+                                sim.0.clock_mut().paused = true;
+                                ui_state.order_mode = MapOrderMode::Normal;
+                                ui_state.general_picker_army = None;
+                                *screen = AppScreen::MainMenu;
+                            }
                             if ui.small_button(loc.0.t("hud-toggle-lang")).clicked() {
                                 loc.0.toggle_locale();
                             }
@@ -304,16 +363,24 @@ pub fn draw_hud_system(
             });
         });
 
-    let Some(state) = map_state.as_deref_mut() else {
-        egui::Window::new(loc.0.t("game-title"))
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .collapsible(false)
+    let state = map_state.as_deref_mut().unwrap();
+
+    // Pick-mode banner when assigning frontline or offensive target on the map.
+    if ui_state.order_mode != MapOrderMode::Normal {
+        let hint_key = match ui_state.order_mode {
+            MapOrderMode::PickFrontline(_) => "army-pick-front-hint",
+            MapOrderMode::PickGoal(_) => "army-pick-goal-hint",
+            MapOrderMode::Normal => "",
+        };
+        egui::Window::new("order_mode_banner")
+            .title_bar(false)
+            .frame(theme::copper_panel_frame())
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 62.0))
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label(loc.0.t("map-loading"));
+                ui.colored_label(palette::GOLD_SELECT, loc.0.t(hint_key));
             });
-        return Ok(());
-    };
+    }
 
     // Economy & POPs Window.
     if ui_state.show_econ {
@@ -346,7 +413,7 @@ pub fn draw_hud_system(
         }
     }
 
-    // Stage 5 windows: Diplomacy, Tech Tree, Events Log, and interactive Event Choice Popup.
+    // Stage 5-8 windows: Diplomacy, Tech Tree, Events Log, Saves, General Picker, and Popups.
     if ui_state.show_dip {
         draw_diplomacy_window(ctx, &mut sim, &loc, &mut ui_state, state);
     }
@@ -357,9 +424,13 @@ pub fn draw_hud_system(
         draw_events_window(ctx, &sim, &loc);
     }
     if ui_state.show_saves {
-        draw_saves_window(ctx, &mut sim, &loc, &mut ui_state, state);
+        let _ = draw_saves_window(ctx, &mut sim, &loc, &mut ui_state, Some(state));
+    }
+    if let Some(army_id) = ui_state.general_picker_army {
+        draw_general_picker(ctx, &mut sim, &loc, &mut ui_state, army_id);
     }
     draw_pending_event_popup(ctx, &mut sim, &loc, state);
+    draw_army_bar(ctx, &mut sim, &loc, &mut ui_state);
 
     // Bottom-right map mode selector (1-5).
     egui::Window::new("map_modes")
@@ -1772,8 +1843,8 @@ fn draw_saves_window(
     sim: &mut SimResource,
     loc: &LocResource,
     ui_state: &mut UiState,
-    map_state: &mut MapState,
-) {
+    map_state: Option<&mut MapState>,
+) -> bool {
     if ui_state.save_list_dirty {
         crate::refresh_save_list(ui_state);
     }
@@ -1843,13 +1914,759 @@ fn draw_saves_window(
     if let Some(slot) = action_save {
         crate::save_game_to_slot(&sim.0, loc, ui_state, &slot);
     }
+    let mut loaded_ok = false;
     if let Some(path) = action_load {
-        crate::load_game_from_path(&mut sim.0, loc, ui_state, Some(map_state), &path);
+        let existed = path.exists();
+        crate::load_game_from_path(&mut sim.0, loc, ui_state, map_state, &path);
+        if existed
+            && ui_state
+                .last_status
+                .as_deref()
+                .is_some_and(|s| s.starts_with(&loc.0.t("saves-loaded-msg")))
+        {
+            loaded_ok = true;
+        }
     }
     if let Some(path) = action_delete {
         crate::delete_saved_slot(loc, ui_state, &path);
     }
     if action_refresh {
         crate::refresh_save_list(ui_state);
+    }
+    loaded_ok
+}
+
+fn draw_main_menu(
+    ctx: &egui::Context,
+    screen: &mut AppScreen,
+    sim: &mut SimResource,
+    loc: &mut LocResource,
+    ui_state: &mut UiState,
+    map_state: &mut MapState,
+) {
+    let latest_save = crate::latest_save_file();
+
+    // Language switch pinned top-right.
+    egui::Window::new("menu_lang_pill")
+        .title_bar(false)
+        .frame(theme::copper_panel_frame())
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0))
+        .resizable(false)
+        .show(ctx, |ui| {
+            if ui.button(loc.0.t("hud-toggle-lang")).clicked() {
+                loc.0.toggle_locale();
+            }
+        });
+
+    let frame = egui::Frame::NONE
+        .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 27, 238))
+        .stroke(egui::Stroke::new(2.0, palette::COPPER_BRIGHT))
+        .corner_radius(egui::CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(34, 28));
+
+    egui::Window::new("hoc_main_menu")
+        .title_bar(false)
+        .frame(frame)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.set_min_width(300.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new(loc.0.t("game-title").to_uppercase())
+                        .color(palette::COPPER_GLOW)
+                        .strong()
+                        .size(28.0),
+                );
+                ui.label(
+                    egui::RichText::new(loc.0.t("menu-subtitle"))
+                        .color(palette::MUTED_TEXT)
+                        .size(12.0),
+                );
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(12.0);
+
+                let btn = |ui: &mut egui::Ui, label: String, highlight: bool| -> egui::Response {
+                    let fill = if highlight {
+                        egui::Color32::from_rgb(92, 58, 34)
+                    } else {
+                        palette::HEADER_PLATE
+                    };
+                    let stroke = if highlight {
+                        palette::COPPER_GLOW
+                    } else {
+                        palette::COPPER_MID
+                    };
+                    ui.add(
+                        egui::Button::new(
+                            egui::RichText::new(label)
+                                .color(palette::CREAM_TEXT)
+                                .strong()
+                                .size(15.0),
+                        )
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(1.4, stroke))
+                        .min_size(egui::vec2(240.0, 36.0)),
+                    )
+                };
+
+                if btn(ui, loc.0.t("menu-new-game"), true).clicked() {
+                    ui_state.show_saves = false;
+                    *screen = AppScreen::CountrySelect;
+                }
+                ui.add_space(6.0);
+
+                let has_save = latest_save.is_some();
+                let cont_resp = ui
+                    .add_enabled(
+                        has_save,
+                        egui::Button::new(
+                            egui::RichText::new(loc.0.t("menu-continue"))
+                                .color(palette::CREAM_TEXT)
+                                .strong()
+                                .size(14.5),
+                        )
+                        .fill(palette::HEADER_PLATE)
+                        .stroke(egui::Stroke::new(1.2, palette::COPPER_DIM))
+                        .min_size(egui::vec2(240.0, 34.0)),
+                    )
+                    .on_disabled_hover_text(loc.0.t("menu-no-saves"));
+                if cont_resp.clicked()
+                    && let Some(meta) = latest_save
+                {
+                    crate::load_game_from_path(
+                        &mut sim.0,
+                        loc,
+                        ui_state,
+                        Some(map_state),
+                        &meta.path,
+                    );
+                    *screen = AppScreen::Playing;
+                }
+                ui.add_space(6.0);
+
+                if btn(ui, loc.0.t("menu-load-game"), false).clicked() {
+                    ui_state.show_saves = !ui_state.show_saves;
+                    ui_state.save_list_dirty = true;
+                }
+                if let Some(meta) = crate::latest_save_file() {
+                    ui.add_space(6.0);
+                    ui.weak(format!("{}.hoc", meta.slot));
+                }
+            });
+        });
+
+    if ui_state.show_saves && draw_saves_window(ctx, sim, loc, ui_state, Some(map_state)) {
+        ui_state.show_saves = false;
+        *screen = AppScreen::Playing;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_country_select(
+    ctx: &egui::Context,
+    screen: &mut AppScreen,
+    sim: &SimResource,
+    loc: &mut LocResource,
+    ui_state: &mut UiState,
+    map_state: &MapState,
+    launch_tag: &mut Option<String>,
+) {
+    // Top banner.
+    egui::Window::new("cs_header")
+        .title_bar(false)
+        .frame(theme::copper_panel_frame())
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 12.0))
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(loc.0.t("cs-title").to_uppercase())
+                        .color(palette::COPPER_GLOW)
+                        .strong()
+                        .size(16.0),
+                );
+                ui.separator();
+                ui.weak(loc.0.t("cs-click-hint"));
+                if ui.small_button(loc.0.t("hud-toggle-lang")).clicked() {
+                    loc.0.toggle_locale();
+                }
+            });
+        });
+
+    // Bottom quick-pick bar for major powers & China.
+    egui::Window::new("cs_quick_pick")
+        .title_bar(false)
+        .frame(theme::copper_panel_frame())
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -14.0))
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong(loc.0.t("cs-quick-pick"));
+                ui.separator();
+                for tag in QUICK_SELECT_TAGS {
+                    let selected = ui_state.country_select_tag == tag;
+                    if ui.selectable_label(selected, tag).clicked() {
+                        ui_state.country_select_tag = tag.to_string();
+                    }
+                }
+            });
+        });
+
+    // Right dossier card for the currently picked nation.
+    let tag = ui_state.country_select_tag.clone();
+    let meta = map_state.data.countries.iter().find(|c| c.tag == tag);
+    let cname = meta.map(|c| c.name.as_str()).unwrap_or(tag.as_str());
+    let swatch = meta
+        .map(|c| egui::Color32::from_rgb(c.color[0], c.color[1], c.color[2]))
+        .unwrap_or(palette::COPPER_MID);
+    let ideo = sim.0.diplomacy().ideology(&tag);
+    let fac_name = sim
+        .0
+        .diplomacy()
+        .country_faction(&tag)
+        .and_then(|fid| sim.0.diplomacy().factions.get(fid))
+        .map(|f| loc.0.t(&f.name_key))
+        .unwrap_or_else(|| loc.0.t("dip-none"));
+    let base_ic = sim
+        .0
+        .economy()
+        .countries
+        .get(&tag)
+        .map(|c| c.base_ic.to_num::<i64>())
+        .unwrap_or(0);
+    let div_cnt = sim.0.military().divisions_for_country(&tag);
+    let prov_cnt = sim
+        .0
+        .military()
+        .controllers
+        .values()
+        .filter(|c| c.as_str() == tag.as_str())
+        .count();
+    let gens: Vec<_> = sim
+        .0
+        .command()
+        .generals
+        .values()
+        .filter(|g| g.country_tag == tag)
+        .collect();
+
+    egui::Window::new("cs_dossier")
+        .title_bar(false)
+        .frame(theme::copper_panel_frame())
+        .anchor(egui::Align2::RIGHT_CENTER, egui::vec2(-16.0, 0.0))
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.set_min_width(250.0);
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(14.0, 26.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 2.0, swatch);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(cname)
+                            .color(palette::COPPER_GLOW)
+                            .strong()
+                            .size(16.0),
+                    );
+                    ui.weak(format!("{tag} · {prov_cnt} prov"));
+                });
+            });
+            ui.separator();
+            ui.label(format!(
+                "{}: {}",
+                loc.0.t("dip-ideology"),
+                loc.0.t(ideo.loc_key())
+            ));
+            ui.label(format!("{}: {fac_name}", loc.0.t("dip-faction")));
+            ui.label(format!(
+                "{}: {base_ic}  |  {}: {div_cnt}",
+                loc.0.t("hud-ic"),
+                loc.0.t("hud-divs")
+            ));
+
+            if !gens.is_empty() {
+                ui.separator();
+                ui.strong(loc.0.t("cs-generals"));
+                for g in gens.iter().take(4) {
+                    ui.small(format!(
+                        "{} ({}/{}/{})",
+                        g.name, g.attack, g.defense, g.logistics
+                    ));
+                }
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button(loc.0.t("cs-back")).clicked() {
+                    *screen = AppScreen::MainMenu;
+                }
+                let start_btn = egui::Button::new(
+                    egui::RichText::new(loc.0.t("cs-start"))
+                        .color(palette::CREAM_TEXT)
+                        .strong(),
+                )
+                .fill(egui::Color32::from_rgb(92, 58, 34))
+                .stroke(egui::Stroke::new(1.4, palette::COPPER_GLOW));
+                if ui.add(start_btn).clicked() {
+                    *launch_tag = Some(tag.clone());
+                }
+            });
+        });
+}
+
+fn draw_drag_box_marquee(painter: &egui::Painter, map_state: &MapState) {
+    let (Some(a), Some(b)) = (map_state.drag_box_start, map_state.drag_box_current) else {
+        return;
+    };
+    if a.distance(b) <= 8.0 {
+        return;
+    }
+    let rect = egui::Rect::from_two_pos(egui::pos2(a.x, a.y), egui::pos2(b.x, b.y));
+    painter.rect_filled(
+        rect,
+        1.0,
+        egui::Color32::from_rgba_unmultiplied(232, 178, 118, 34),
+    );
+    painter.rect_stroke(
+        rect,
+        1.0,
+        egui::Stroke::new(1.4, palette::GOLD_SELECT),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Renders player army frontlines (colored ribbons) and offensive plan arrows with planning `%`.
+fn draw_command_overlay(
+    painter: &egui::Painter,
+    camera: &Camera,
+    cam_gtf: &GlobalTransform,
+    map_state: &MapState,
+    sim: &SimResource,
+    ui_state: &UiState,
+) {
+    let ref_x = cam_gtf.translation().x;
+    let to_screen = |pid: u32| -> Option<egui::Pos2> {
+        let prov = map_state.data.provinces.get((pid - 1) as usize)?;
+        let world = map_state.centroid_to_world(prov.centroid, ref_x);
+        let vp = camera.world_to_viewport(cam_gtf, world.extend(0.0)).ok()?;
+        Some(egui::pos2(vp.x, vp.y))
+    };
+    let screen_rect = painter.clip_rect().expand(80.0);
+
+    for army in sim.0.command().armies.values() {
+        if army.owner_tag != ui_state.player_tag {
+            continue;
+        }
+        let is_selected = ui_state.selected_army_id == Some(army.id);
+        let col = egui::Color32::from_rgb(army.color[0], army.color[1], army.color[2]);
+        let ribbon_alpha = if is_selected { 215 } else { 130 };
+        let ribbon_col = egui::Color32::from_rgba_unmultiplied(
+            army.color[0],
+            army.color[1],
+            army.color[2],
+            ribbon_alpha,
+        );
+
+        // Draw subtle army frontline markers on every border province assigned to this army.
+        if !army.frontline_provinces.is_empty() {
+            let mut sum_x = 0.0f32;
+            let mut sum_y = 0.0f32;
+            let mut cnt = 0usize;
+            for &pid in &army.frontline_provinces {
+                if let Some(pt) = to_screen(pid) {
+                    if screen_rect.contains(pt) {
+                        painter.circle_stroke(
+                            pt,
+                            if is_selected { 11.0 } else { 8.0 },
+                            egui::Stroke::new(if is_selected { 2.6 } else { 1.6 }, ribbon_col),
+                        );
+                    }
+                    sum_x += pt.x;
+                    sum_y += pt.y;
+                    cnt += 1;
+                }
+            }
+            // Offensive battle plan arrow from frontline center to target province.
+            if let Some(goal_pid) = army.offensive_goal
+                && cnt > 0
+                && let Some(goal_pt) = to_screen(goal_pid)
+            {
+                let origin = egui::pos2(sum_x / cnt as f32, sum_y / cnt as f32);
+                if origin.distance(goal_pt) > 12.0 && origin.distance(goal_pt) < 1200.0 {
+                    let width = if army.plan_active { 4.2 } else { 2.8 };
+                    let arrow_col = if army.plan_active {
+                        palette::GOLD_SELECT
+                    } else {
+                        col
+                    };
+                    draw_dashed_line(
+                        painter,
+                        origin,
+                        goal_pt,
+                        10.0,
+                        6.0,
+                        egui::Stroke::new(width, arrow_col),
+                    );
+                    draw_arrowhead(painter, origin, goal_pt, 12.0, arrow_col);
+                    let mid =
+                        egui::pos2((origin.x + goal_pt.x) * 0.5, (origin.y + goal_pt.y) * 0.5);
+                    let tag_rect = egui::Rect::from_center_size(mid, egui::vec2(38.0, 15.0));
+                    painter.rect_filled(tag_rect, 2.0, palette::PANEL_BG_DARK);
+                    painter.rect_stroke(
+                        tag_rect,
+                        2.0,
+                        egui::Stroke::new(1.0, arrow_col),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        mid,
+                        egui::Align2::CENTER_CENTER,
+                        format!("+{}%", army.planning_bonus),
+                        egui::FontId::monospace(9.0),
+                        palette::CREAM_TEXT,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Bottom-center horizontal card bar for armies, generals, hotkeys, frontlines, and battle plans.
+fn draw_army_bar(
+    ctx: &egui::Context,
+    sim: &mut SimResource,
+    loc: &LocResource,
+    ui_state: &mut UiState,
+) {
+    let ptag = ui_state.player_tag.clone();
+    let armies: Vec<_> = sim
+        .0
+        .command()
+        .armies
+        .values()
+        .filter(|a| a.owner_tag == ptag)
+        .cloned()
+        .collect();
+
+    let mut create_from_sel = false;
+    let mut select_army: Option<u64> = None;
+    let mut toggle_plan: Option<u64> = None;
+    let mut cycle_agg: Option<u64> = None;
+    let mut delete_army: Option<u64> = None;
+    let mut open_gen_picker: Option<u64> = None;
+    let mut pick_front: Option<u64> = None;
+    let mut pick_goal: Option<u64> = None;
+
+    egui::Window::new("army_bar")
+        .title_bar(false)
+        .frame(theme::copper_panel_frame())
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -10.0))
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                for army in &armies {
+                    let is_sel = ui_state.selected_army_id == Some(army.id);
+                    let border = if is_sel {
+                        palette::GOLD_SELECT
+                    } else {
+                        palette::COPPER_DIM
+                    };
+                    let card_frame = egui::Frame::NONE
+                        .fill(palette::CARD_BG)
+                        .stroke(egui::Stroke::new(if is_sel { 1.8 } else { 1.0 }, border))
+                        .corner_radius(egui::CornerRadius::same(3))
+                        .inner_margin(egui::Margin::symmetric(6, 4));
+                    card_frame.show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_min_width(118.0);
+                            ui.horizontal(|ui| {
+                                let (swatch_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(5.0, 14.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    swatch_rect,
+                                    1.0,
+                                    egui::Color32::from_rgb(
+                                        army.color[0],
+                                        army.color[1],
+                                        army.color[2],
+                                    ),
+                                );
+                                let slot_prefix = army
+                                    .group_slot
+                                    .map(|s| format!("[{s}] "))
+                                    .unwrap_or_default();
+                                if ui
+                                    .selectable_label(
+                                        is_sel,
+                                        format!(
+                                            "{slot_prefix}{}/{}",
+                                            army.division_ids.len(),
+                                            MAX_ARMY_DIVISIONS
+                                        ),
+                                    )
+                                    .on_hover_text(&army.name)
+                                    .clicked()
+                                {
+                                    select_army = Some(army.id);
+                                }
+                                if ui.small_button("x").clicked() {
+                                    delete_army = Some(army.id);
+                                }
+                            });
+
+                            let gen_label = army
+                                .general_id
+                                .as_deref()
+                                .and_then(|gid| sim.0.command().generals.get(gid))
+                                .map(|g| {
+                                    let last = g.name.split_whitespace().last().unwrap_or(&g.name);
+                                    format!("{last} {}/{}/{}", g.attack, g.defense, g.logistics)
+                                })
+                                .unwrap_or_else(|| loc.0.t("army-no-general"));
+                            if ui.small_button(gen_label).clicked() {
+                                open_gen_picker = Some(army.id);
+                            }
+
+                            let plan_frac =
+                                f32::from(army.planning_bonus) / f32::from(MAX_PLANNING_BONUS);
+                            theme::copper_progress_bar(
+                                ui,
+                                plan_frac,
+                                if army.plan_active {
+                                    palette::GOLD_SELECT
+                                } else {
+                                    palette::COPPER_MID
+                                },
+                                &format!(
+                                    "{}: +{}%",
+                                    loc.0.t("army-plan-bonus"),
+                                    army.planning_bonus
+                                ),
+                            );
+
+                            ui.horizontal(|ui| {
+                                let front_on = army.frontline_enemy_tag.is_some();
+                                if ui
+                                    .selectable_label(
+                                        front_on
+                                            || ui_state.order_mode
+                                                == MapOrderMode::PickFrontline(army.id),
+                                        loc.0.t("army-front"),
+                                    )
+                                    .clicked()
+                                {
+                                    pick_front = Some(army.id);
+                                }
+                                let goal_on = army.offensive_goal.is_some();
+                                if ui
+                                    .selectable_label(
+                                        goal_on
+                                            || ui_state.order_mode
+                                                == MapOrderMode::PickGoal(army.id),
+                                        loc.0.t("army-goal"),
+                                    )
+                                    .clicked()
+                                {
+                                    pick_goal = Some(army.id);
+                                }
+                                let exec_lbl = if army.plan_active { "||" } else { ">" };
+                                let can_exec = front_on && goal_on;
+                                if ui
+                                    .add_enabled(can_exec, egui::Button::new(exec_lbl).small())
+                                    .clicked()
+                                {
+                                    toggle_plan = Some(army.id);
+                                }
+                                if ui
+                                    .small_button(army.aggression.short_label())
+                                    .on_hover_text(loc.0.t(army.aggression.loc_key()))
+                                    .clicked()
+                                {
+                                    cycle_agg = Some(army.id);
+                                }
+                            });
+                        });
+                    });
+                }
+
+                let add_resp = ui
+                    .add_enabled(
+                        !ui_state.selected_divs.is_empty(),
+                        egui::Button::new(loc.0.t("army-new")).small(),
+                    )
+                    .on_hover_text(loc.0.t("army-bar-hint"));
+                if add_resp.clicked() {
+                    create_from_sel = true;
+                }
+            });
+        });
+
+    if create_from_sel {
+        let div_ids = ui_state.selected_divs.clone();
+        let aid = sim.0.command_mut().create_army(&ptag, &div_ids, None);
+        ui_state.selected_army_id = Some(aid);
+    }
+    if let Some(aid) = select_army {
+        ui_state.selected_army_id = Some(aid);
+        if let Some(army) = sim.0.command().armies.get(&aid) {
+            ui_state.selected_divs = army.division_ids.iter().copied().collect();
+        }
+    }
+    if let Some(aid) = pick_front {
+        ui_state.order_mode = if ui_state.order_mode == MapOrderMode::PickFrontline(aid) {
+            MapOrderMode::Normal
+        } else {
+            MapOrderMode::PickFrontline(aid)
+        };
+    }
+    if let Some(aid) = pick_goal {
+        ui_state.order_mode = if ui_state.order_mode == MapOrderMode::PickGoal(aid) {
+            MapOrderMode::Normal
+        } else {
+            MapOrderMode::PickGoal(aid)
+        };
+    }
+    if let Some(aid) = toggle_plan
+        && let Some(army) = sim.0.command_mut().armies.get_mut(&aid)
+    {
+        army.plan_active = !army.plan_active;
+    }
+    if let Some(aid) = cycle_agg
+        && let Some(army) = sim.0.command_mut().armies.get_mut(&aid)
+    {
+        army.aggression = army.aggression.next();
+    }
+    if let Some(aid) = delete_army {
+        sim.0.command_mut().delete_army(aid);
+        if ui_state.selected_army_id == Some(aid) {
+            ui_state.selected_army_id = None;
+        }
+        if ui_state.general_picker_army == Some(aid) {
+            ui_state.general_picker_army = None;
+        }
+    }
+    if let Some(aid) = open_gen_picker {
+        ui_state.general_picker_army = if ui_state.general_picker_army == Some(aid) {
+            None
+        } else {
+            Some(aid)
+        };
+    }
+}
+
+fn draw_general_picker(
+    ctx: &egui::Context,
+    sim: &mut SimResource,
+    loc: &LocResource,
+    ui_state: &mut UiState,
+    army_id: u64,
+) {
+    let Some(army_snap) = sim.0.command().armies.get(&army_id).cloned() else {
+        ui_state.general_picker_army = None;
+        return;
+    };
+    let gens: Vec<_> = sim
+        .0
+        .command()
+        .generals
+        .values()
+        .filter(|g| g.country_tag == army_snap.owner_tag)
+        .cloned()
+        .collect();
+
+    let mut chosen: Option<Option<String>> = None;
+    let mut close = false;
+    egui::Window::new(format!(
+        "{} — {}",
+        loc.0.t("gen-picker-title"),
+        army_snap.name
+    ))
+    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+    .collapsible(false)
+    .default_width(360.0)
+    .show(ctx, |ui| {
+        if army_snap.general_id.is_some() && ui.button(loc.0.t("gen-unassign")).clicked() {
+            chosen = Some(None);
+        }
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .max_height(260.0)
+            .show(ui, |ui| {
+                for g in &gens {
+                    let trait_names: Vec<String> =
+                        g.traits.iter().map(|t| loc.0.t(t.loc_key())).collect();
+                    let active = army_snap.general_id.as_deref() == Some(g.id.as_str());
+                    let in_other = g.assigned_army_id.is_some() && !active;
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui
+                                .allocate_exact_size(egui::vec2(16.0, 22.0), egui::Sense::hover());
+                            ui.painter().rect_filled(
+                                r,
+                                2.0,
+                                egui::Color32::from_rgb(
+                                    g.portrait_color[0],
+                                    g.portrait_color[1],
+                                    g.portrait_color[2],
+                                ),
+                            );
+                            ui.vertical(|ui| {
+                                ui.strong(format!(
+                                    "{} ({} {})",
+                                    g.name,
+                                    loc.0.t("gen-lvl"),
+                                    g.level
+                                ));
+                                ui.small(format!(
+                                    "{}:{}  {}:{}  {}:{}  |  {}: {}/{}",
+                                    loc.0.t("gen-atk"),
+                                    g.attack,
+                                    loc.0.t("gen-def"),
+                                    g.defense,
+                                    loc.0.t("gen-log"),
+                                    g.logistics,
+                                    loc.0.t("gen-xp"),
+                                    g.xp,
+                                    u32::from(g.level.max(1)) * 100
+                                ));
+                                if !trait_names.is_empty() {
+                                    ui.weak(trait_names.join(", "));
+                                }
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let lbl = if active {
+                                        loc.0.t("gen-in-use")
+                                    } else if in_other {
+                                        loc.0.t("dip-join")
+                                    } else {
+                                        loc.0.t("prov-select-divs")
+                                    };
+                                    if ui.selectable_label(active, lbl).clicked() {
+                                        chosen = Some(Some(g.id.clone()));
+                                    }
+                                },
+                            );
+                        });
+                    });
+                }
+            });
+        ui.separator();
+        if ui.button(loc.0.t("cs-back")).clicked() {
+            close = true;
+        }
+    });
+
+    if let Some(sel) = chosen {
+        sim.0.command_mut().assign_general(army_id, sel.as_deref());
+        close = true;
+    }
+    if close {
+        ui_state.general_picker_army = None;
     }
 }

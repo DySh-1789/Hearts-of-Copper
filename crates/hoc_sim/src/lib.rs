@@ -2,6 +2,7 @@
 
 pub mod ai;
 pub mod clock;
+pub mod command;
 pub mod diplomacy;
 pub mod economy;
 pub mod events;
@@ -17,6 +18,7 @@ use hoc_data::config::GameConfig;
 use hoc_data::diplomacy::DiplomacyConfig;
 use hoc_data::economy::EconomyConfig;
 use hoc_data::events::EventsConfig;
+use hoc_data::generals::GeneralsConfig;
 use hoc_data::map::WorldMapData;
 use hoc_data::military::MilitaryConfig;
 use hoc_data::tech::TechConfig;
@@ -24,6 +26,10 @@ use serde::{Deserialize, Serialize};
 
 pub use ai::AiState;
 pub use clock::{GameDate, GameSpeed, SimClock};
+pub use command::{
+    ArmyState, CommandState, DivisionCommandBonus, GeneralState, MAX_ARMY_DIVISIONS,
+    MAX_PLANNING_BONUS, PlanAggression, compute_frontline_provinces,
+};
 pub use diplomacy::{DiplomacyState, FactionState};
 pub use economy::{
     CountryEcon, EconError, EconomyState, PopState, PopStratum, ProductionOrder, ProvinceEcon,
@@ -78,6 +84,7 @@ impl SimWorld {
         world.insert_resource(EventsState::default());
         world.insert_resource(TechState::default());
         world.insert_resource(AiState::default());
+        world.insert_resource(CommandState::default());
         world.insert_resource(SimPlayerTag::default());
 
         let mut schedule = Schedule::default();
@@ -129,6 +136,16 @@ impl SimWorld {
     /// Initializes Stage 6 deterministic utility AI state from RON weights.
     pub fn initialize_ai(&mut self, ai_cfg: &AiConfig) {
         self.world.insert_resource(AiState::initialize(ai_cfg));
+    }
+
+    /// Initializes Stage 8 generals, armies, and frontline automation from RON definitions.
+    pub fn initialize_command(&mut self, map: &WorldMapData, generals_cfg: &GeneralsConfig) {
+        let command = CommandState::initialize_from_map(
+            map,
+            generals_cfg,
+            self.world.resource::<MilitaryState>(),
+        );
+        self.world.insert_resource(command);
     }
 
     /// Advances the simulation by exactly one hour tick.
@@ -209,6 +226,14 @@ impl SimWorld {
 
     pub fn ai_mut(&mut self) -> Mut<'_, AiState> {
         self.world.resource_mut::<AiState>()
+    }
+
+    pub fn command(&self) -> &CommandState {
+        self.world.resource::<CommandState>()
+    }
+
+    pub fn command_mut(&mut self) -> Mut<'_, CommandState> {
+        self.world.resource_mut::<CommandState>()
     }
 
     /// Executes an event option for `event_id` with full mutable access to world resources.
@@ -293,18 +318,31 @@ impl SimWorld {
         ok
     }
 
-    /// Issues an A* move order respecting military access and faction alliances.
+    /// Issues a manual A* move order respecting military access and faction alliances.
+    /// Manual orders take precedence over automated frontline movement until the division is idle.
     pub fn order_move(&mut self, div_ids: &[u64], goal_province: u32) -> usize {
         let graph = self.province_graph().clone();
         let diplomacy = self.diplomacy().clone();
         let tech_mods = self.tech().all_modifiers();
-        self.military_mut().order_move_with_context(
+        let count = self.military_mut().order_move_with_context(
             div_ids,
             goal_province,
             &graph,
             Some(&diplomacy),
             &tech_mods,
-        )
+        );
+        if count > 0 {
+            self.command_mut().mark_manual_order(div_ids);
+        }
+        count
+    }
+
+    /// Assigns an army's frontline to the shared land border with `enemy_tag`.
+    pub fn set_army_frontline(&mut self, army_id: u64, enemy_tag: Option<String>) -> usize {
+        let graph = self.province_graph().clone();
+        let military = self.military().clone();
+        self.command_mut()
+            .set_frontline(army_id, enemy_tag, &military, &graph)
     }
 
     pub fn snapshot(&self) -> SimSnapshot {
@@ -327,6 +365,7 @@ impl SimWorld {
             events: self.world.resource::<EventsState>().clone(),
             tech: self.world.resource::<TechState>().clone(),
             ai: self.world.resource::<AiState>().clone(),
+            command: self.world.resource::<CommandState>().clone(),
         }
     }
 
@@ -339,10 +378,11 @@ impl SimWorld {
         self.world.insert_resource(save.events);
         self.world.insert_resource(save.tech);
         self.world.insert_resource(save.ai);
+        self.world.insert_resource(save.command);
     }
 }
 
-/// Fixed-order daily ECS system advancing tech research, capitulations, events, and utility AI.
+/// Fixed-order daily ECS system advancing tech, capitulations, events, AI, and army frontlines.
 #[allow(clippy::too_many_arguments)]
 fn stage5_daily_system(
     clock: Res<SimClock>,
@@ -354,6 +394,7 @@ fn stage5_daily_system(
     mut events: ResMut<EventsState>,
     mut tech: ResMut<TechState>,
     mut ai: ResMut<AiState>,
+    mut command: ResMut<CommandState>,
 ) {
     if clock.date.hour != 0 {
         return;
@@ -370,6 +411,8 @@ fn stage5_daily_system(
         &mut tech,
         &graph,
     );
+    let tech_mods = tech.all_modifiers();
+    command.step_daily(&mut military, &diplomacy, &graph, &tech_mods);
     ai.evaluate_day(
         day_index,
         &player_tag.0,
@@ -664,20 +707,27 @@ mod tests {
         );
     }
 
+    fn load_generals_config() -> GeneralsConfig {
+        GeneralsConfig::from_ron_str(include_str!("../../../assets/data/generals_config.ron"))
+            .expect("valid generals_config.ron")
+    }
+
     #[test]
     fn full_world_save_load_preserves_determinism() {
         let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
         let aicfg = load_ai_config();
+        let gencfg = load_generals_config();
 
         let mut sim_orig = SimWorld::new(&gcfg, 7777);
         sim_orig.initialize_world(&map, &ecfg, &mcfg);
         sim_orig.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
         sim_orig.initialize_ai(&aicfg);
+        sim_orig.initialize_command(&map, &gencfg);
         sim_orig.set_player_tag("USA");
         assert!(sim_orig.declare_war_with_allies("GER", "POL"));
         sim_orig.step_hours(24 * 10);
 
-        // Save mid-war with AI, economy, research, events, and supply active.
+        // Save mid-war with AI, economy, research, events, supply, and command active.
         let bytes = encode_save(&sim_orig.to_save()).expect("encode full world save");
         let loaded_save = decode_save(&bytes).expect("decode full world save");
 
@@ -685,6 +735,7 @@ mod tests {
         sim_loaded.initialize_world(&map, &ecfg, &mcfg);
         sim_loaded.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
         sim_loaded.initialize_ai(&aicfg);
+        sim_loaded.initialize_command(&map, &gencfg);
         sim_loaded.set_player_tag("USA");
         sim_loaded.load_save(loaded_save);
 
@@ -709,5 +760,140 @@ mod tests {
         assert_eq!(sim_orig.events().flags, sim_loaded.events().flags);
         assert_eq!(sim_orig.tech().countries, sim_loaded.tech().countries);
         assert_eq!(sim_orig.ai().decisions_made, sim_loaded.ai().decisions_made);
+        assert_eq!(sim_orig.command(), sim_loaded.command());
+    }
+
+    #[test]
+    fn generals_armies_frontline_and_planning_bonus() {
+        let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
+        let gencfg = load_generals_config();
+
+        let mut sim = SimWorld::new(&gcfg, 1936);
+        sim.initialize_world(&map, &ecfg, &mcfg);
+        sim.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+        sim.initialize_command(&map, &gencfg);
+
+        assert!(sim.command().generals.contains_key("ger_guderian"));
+        assert!(sim.command().generals.contains_key("sov_zhukov"));
+        assert!(sim.command().generals.contains_key("chi_xue_yue"));
+        // Minor countries without historical entries receive deterministic generated generals.
+        assert!(
+            sim.command()
+                .generals
+                .values()
+                .any(|g| g.country_tag == "SWE")
+        );
+
+        let ger_army_id = sim
+            .command()
+            .army_in_slot("GER", 1)
+            .expect("GER must start with Army in group slot 1")
+            .id;
+        let front_len = sim.set_army_frontline(ger_army_id, Some("POL".to_string()));
+        assert!(front_len > 0, "GER-POL shared frontline must be non-empty");
+
+        let pol_goal = sim
+            .military()
+            .capitals
+            .get("POL")
+            .copied()
+            .expect("POL must have capital");
+        sim.command_mut()
+            .set_offensive_goal(ger_army_id, Some(pol_goal));
+
+        let bonuses = sim.command().build_division_bonuses(sim.military());
+        let first_div = *sim.command().armies[&ger_army_id]
+            .division_ids
+            .iter()
+            .next()
+            .unwrap();
+        assert!(bonuses[&first_div].attack_pct > 0);
+
+        sim.step_hours(24 * 6);
+        let army = &sim.command().armies[&ger_army_id];
+        assert!(
+            army.planning_bonus > 0 && army.planning_bonus <= MAX_PLANNING_BONUS,
+            "planning bonus should grow while preparing offensive plan (got {})",
+            army.planning_bonus
+        );
+    }
+
+    #[test]
+    fn offensive_plan_captures_undefended_border_and_respects_manual_override() {
+        let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
+        let gencfg = load_generals_config();
+
+        let mut sim = SimWorld::new(&gcfg, 888);
+        sim.initialize_world(&map, &ecfg, &mcfg);
+        sim.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+        sim.initialize_command(&map, &gencfg);
+        // Disable global AI so only the Army frontline/plan executes orders.
+        sim.ai_mut().enabled = false;
+        sim.set_player_tag("GER");
+
+        let ger_army_id = sim.command().army_in_slot("GER", 1).unwrap().id;
+        assert!(sim.set_army_frontline(ger_army_id, Some("POL".to_string())) > 0);
+        let pol_cap = sim.military().capitals["POL"];
+        sim.command_mut()
+            .set_offensive_goal(ger_army_id, Some(pol_cap));
+
+        let front_pid = sim.command().armies[&ger_army_id].frontline_provinces[0];
+        let ger_divs: Vec<u64> = sim.command().armies[&ger_army_id]
+            .division_ids
+            .iter()
+            .copied()
+            .collect();
+        for &id in &ger_divs {
+            if let Some(d) = sim.military_mut().divisions.get_mut(&id) {
+                d.province_id = front_pid;
+                d.path.clear();
+            }
+        }
+        let pol_divs: Vec<u64> = sim
+            .military()
+            .divisions
+            .iter()
+            .filter(|(_, d)| d.owner_tag == "POL")
+            .map(|(&id, _)| id)
+            .collect();
+        for id in pol_divs {
+            sim.military_mut().divisions.remove(&id);
+        }
+
+        let berlin = sim.military().capitals["GER"];
+        if berlin != front_pid {
+            assert_eq!(sim.order_move(&[ger_divs[0]], berlin), 1);
+            assert!(sim.command().manual_override_divs.contains(&ger_divs[0]));
+        }
+
+        let initial_pol = sim
+            .military()
+            .controllers
+            .values()
+            .filter(|c| c.as_str() == "POL")
+            .count();
+        assert!(sim.declare_war_with_allies("GER", "POL"));
+        sim.command_mut()
+            .armies
+            .get_mut(&ger_army_id)
+            .unwrap()
+            .plan_active = true;
+        sim.command_mut()
+            .armies
+            .get_mut(&ger_army_id)
+            .unwrap()
+            .aggression = PlanAggression::Aggressive;
+
+        sim.step_hours(24 * 8);
+        let final_pol = sim
+            .military()
+            .controllers
+            .values()
+            .filter(|c| c.as_str() == "POL")
+            .count();
+        assert!(
+            final_pol < initial_pol,
+            "active offensive plan should capture enemy provinces (before={initial_pol}, after={final_pol})"
+        );
     }
 }
