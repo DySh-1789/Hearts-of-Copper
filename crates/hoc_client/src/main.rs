@@ -20,6 +20,7 @@ use hoc_data::economy::EconomyConfig;
 use hoc_data::events::EventsConfig;
 use hoc_data::generals::GeneralsConfig;
 use hoc_data::military::MilitaryConfig;
+use hoc_data::naval::NavalConfig;
 use hoc_data::tech::TechConfig;
 use hoc_data::templates::TemplatesConfig;
 use hoc_sim::{
@@ -108,6 +109,11 @@ pub struct DecisionsConfigAsset(pub DecisionsConfig);
 #[serde(transparent)]
 pub struct AirConfigAsset(pub AirConfig);
 
+/// Bevy asset wrapper for `assets/data/naval_config.ron`.
+#[derive(Asset, TypePath, Debug, Clone, Deserialize)]
+#[serde(transparent)]
+pub struct NavalConfigAsset(pub NavalConfig);
+
 #[derive(Resource)]
 pub struct ConfigHandle(pub Handle<GameConfigAsset>);
 
@@ -124,6 +130,7 @@ pub struct GameConfigsFallback {
     pub templates: TemplatesConfig,
     pub decisions: DecisionsConfig,
     pub air: AirConfig,
+    pub naval: NavalConfig,
 }
 
 #[derive(Resource)]
@@ -132,7 +139,7 @@ pub struct SimResource(pub SimWorld);
 #[derive(Resource, Default)]
 pub struct InspectorOpen(pub bool);
 
-/// Interactive UI panel toggles and draft form values across Stages 3-11.
+/// Interactive UI panel toggles and draft form values across Stages 3-12.
 #[derive(Resource)]
 pub struct UiState {
     pub player_tag: String,
@@ -143,6 +150,9 @@ pub struct UiState {
     pub show_army: bool,
     pub show_designer: bool,
     pub show_air: bool,
+    pub show_navy: bool,
+    pub show_ledger: bool,
+    pub ledger_sort_col: u8,
     pub show_decisions: bool,
     pub show_dip: bool,
     pub show_tech: bool,
@@ -184,6 +194,9 @@ impl Default for UiState {
             show_army: false,
             show_designer: false,
             show_air: false,
+            show_navy: false,
+            show_ledger: false,
+            ledger_sort_col: 0,
             show_decisions: false,
             show_dip: false,
             show_tech: false,
@@ -378,6 +391,9 @@ fn main() {
             .expect("default decisions_config.ron must be valid");
     let default_air = AirConfig::from_ron_str(include_str!("../../../assets/data/air_config.ron"))
         .expect("default air_config.ron must be valid");
+    let default_naval =
+        NavalConfig::from_ron_str(include_str!("../../../assets/data/naval_config.ron"))
+            .expect("default naval_config.ron must be valid");
     let sim = SimWorld::new(&default_cfg, 1936);
 
     let mut app = App::new();
@@ -407,6 +423,7 @@ fn main() {
             RonAssetPlugin::<TemplatesConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<DecisionsConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<AirConfigAsset>::new(&["ron"]),
+            RonAssetPlugin::<NavalConfigAsset>::new(&["ron"]),
             RonAssetPlugin::<WorldMapAsset>::new(&["ron"]),
         ))
         .init_resource::<AppScreen>()
@@ -426,6 +443,7 @@ fn main() {
             templates: default_tmpl,
             decisions: default_decisions,
             air: default_air,
+            naval: default_naval,
         })
         .insert_resource(SimResource(sim))
         .add_systems(
@@ -612,6 +630,10 @@ fn utility_hotkeys_system(
             ui_state.show_tech = false;
         } else if ui_state.show_dip {
             ui_state.show_dip = false;
+        } else if ui_state.show_ledger {
+            ui_state.show_ledger = false;
+        } else if ui_state.show_navy {
+            ui_state.show_navy = false;
         } else if ui_state.show_air {
             ui_state.show_air = false;
         } else if ui_state.show_designer {

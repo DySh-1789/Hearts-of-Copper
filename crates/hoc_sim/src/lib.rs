@@ -11,6 +11,7 @@ pub mod events;
 pub mod graph;
 pub mod math;
 pub mod military;
+pub mod naval;
 pub mod save;
 pub mod stats;
 pub mod tech;
@@ -27,6 +28,7 @@ use hoc_data::events::EventsConfig;
 use hoc_data::generals::GeneralsConfig;
 use hoc_data::map::WorldMapData;
 use hoc_data::military::MilitaryConfig;
+use hoc_data::naval::NavalConfig;
 use hoc_data::tech::TechConfig;
 use hoc_data::templates::TemplatesConfig;
 use serde::{Deserialize, Serialize};
@@ -48,6 +50,7 @@ pub use events::EventsState;
 pub use graph::{ProvinceGraph, ProvinceId};
 pub use math::{SimFixed, SimRng};
 pub use military::{Battle, Division, MilitaryState, ProvinceNavInfo};
+pub use naval::{NavalMission, NavalState, ShipState};
 pub use save::{
     SAVE_FILE_EXT, SAVE_FORMAT_VERSION, SaveError, SaveGame, SaveMetadata, decode_save,
     delete_save_file, encode_save, list_save_files, load_from_file, sanitize_slot_name,
@@ -100,6 +103,7 @@ impl SimWorld {
         world.insert_resource(DecisionsState::default());
         world.insert_resource(CampaignStats::default());
         world.insert_resource(AirState::default());
+        world.insert_resource(NavalState::default());
         world.insert_resource(SimPlayerTag::default());
 
         let mut schedule = Schedule::default();
@@ -179,6 +183,16 @@ impl SimWorld {
     pub fn initialize_air(&mut self, air_cfg: &AirConfig) {
         let air = AirState::initialize_from_map(air_cfg, self.world.resource::<MilitaryState>());
         self.world.insert_resource(air);
+    }
+
+    /// Initializes Stage 12 naval fleets, sea-zone battles, and convoy raiding.
+    pub fn initialize_naval(&mut self, naval_cfg: &NavalConfig) {
+        let naval = NavalState::initialize_from_map(
+            naval_cfg,
+            self.world.resource::<MilitaryState>(),
+            self.world.resource::<ProvinceGraph>(),
+        );
+        self.world.insert_resource(naval);
     }
 
     /// Advances the simulation by exactly one hour tick.
@@ -299,6 +313,14 @@ impl SimWorld {
 
     pub fn air_mut(&mut self) -> Mut<'_, AirState> {
         self.world.resource_mut::<AirState>()
+    }
+
+    pub fn naval(&self) -> &NavalState {
+        self.world.resource::<NavalState>()
+    }
+
+    pub fn naval_mut(&mut self) -> Mut<'_, NavalState> {
+        self.world.resource_mut::<NavalState>()
     }
 
     /// Executes an event option for `event_id` with full mutable access to world resources.
@@ -475,6 +497,7 @@ impl SimWorld {
             decisions: self.world.resource::<DecisionsState>().clone(),
             stats: self.world.resource::<CampaignStats>().clone(),
             air: self.world.resource::<AirState>().clone(),
+            naval: self.world.resource::<NavalState>().clone(),
         }
     }
 
@@ -492,10 +515,11 @@ impl SimWorld {
         self.world.insert_resource(save.decisions);
         self.world.insert_resource(save.stats);
         self.world.insert_resource(save.air);
+        self.world.insert_resource(save.naval);
     }
 }
 
-/// Fixed-order daily ECS system advancing tech, capitulations, events, frontlines, air, victory, and AI.
+/// Fixed-order daily ECS system advancing tech, capitulations, events, frontlines, air, naval, victory, and AI.
 #[allow(clippy::too_many_arguments)]
 fn stage5_daily_system(
     clock: Res<SimClock>,
@@ -511,6 +535,7 @@ fn stage5_daily_system(
     mut templates: ResMut<TemplateState>,
     mut stats: ResMut<CampaignStats>,
     mut air: ResMut<AirState>,
+    mut naval: ResMut<NavalState>,
 ) {
     if clock.date.hour != 0 {
         return;
@@ -533,8 +558,10 @@ fn stage5_daily_system(
     command.step_daily(&mut military, &diplomacy, &graph, &tech_mods);
     if ai.enabled {
         air.assign_ai_missions(&player_tag.0, &military);
+        naval.assign_ai_missions(&player_tag.0, &military, &graph);
     }
     air.step_daily(&mut economy, &military);
+    naval.step_daily(&mut economy, &military, &graph);
     ai.evaluate_day_full(
         day_index,
         &player_tag.0,
@@ -851,6 +878,11 @@ mod tests {
             .expect("valid air_config.ron")
     }
 
+    fn load_naval_config() -> NavalConfig {
+        NavalConfig::from_ron_str(include_str!("../../../assets/data/naval_config.ron"))
+            .expect("valid naval_config.ron")
+    }
+
     #[test]
     fn full_world_save_load_preserves_determinism() {
         let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
@@ -859,6 +891,7 @@ mod tests {
         let tmplcfg = load_templates_config();
         let deccfg = load_decisions_config();
         let aircfg = load_air_config();
+        let navcfg = load_naval_config();
 
         let mut sim_orig = SimWorld::new(&gcfg, 7777);
         sim_orig.initialize_world(&map, &ecfg, &mcfg);
@@ -868,11 +901,12 @@ mod tests {
         sim_orig.initialize_templates(&map, &tmplcfg);
         sim_orig.initialize_decisions(&deccfg);
         sim_orig.initialize_air(&aircfg);
+        sim_orig.initialize_naval(&navcfg);
         sim_orig.set_player_tag("USA");
         assert!(sim_orig.declare_war_with_allies("GER", "POL"));
         sim_orig.step_hours(24 * 10);
 
-        // Save mid-war with AI, economy, research, events, supply, command, templates, decisions, stats, and air active.
+        // Save mid-war with ALL subsystems active.
         let bytes = encode_save(&sim_orig.to_save()).expect("encode full world save");
         let loaded_save = decode_save(&bytes).expect("decode full world save");
 
@@ -884,6 +918,7 @@ mod tests {
         sim_loaded.initialize_templates(&map, &tmplcfg);
         sim_loaded.initialize_decisions(&deccfg);
         sim_loaded.initialize_air(&aircfg);
+        sim_loaded.initialize_naval(&navcfg);
         sim_loaded.set_player_tag("USA");
         sim_loaded.load_save(loaded_save);
 
@@ -913,6 +948,7 @@ mod tests {
         assert_eq!(sim_orig.decisions(), sim_loaded.decisions());
         assert_eq!(sim_orig.stats(), sim_loaded.stats());
         assert_eq!(sim_orig.air(), sim_loaded.air());
+        assert_eq!(sim_orig.naval(), sim_loaded.naval());
     }
 
     #[test]
@@ -1253,5 +1289,99 @@ mod tests {
         sim.step_hours(24 * 3);
         assert!(sim.air().total_bombing_hits > before_hits);
         assert!(sim.air().superiority.contains_key(&london));
+    }
+
+    #[test]
+    fn naval_battles_and_convoy_raids_work() {
+        let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
+        let navcfg = load_naval_config();
+        let mut sim = SimWorld::new(&gcfg, 1942);
+        sim.initialize_world(&map, &ecfg, &mcfg);
+        sim.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+        sim.initialize_naval(&navcfg);
+
+        assert!(sim.naval().ships_for_country("ENG") >= 10);
+        assert!(sim.naval().ships_for_country("GER") >= 6);
+        assert!(sim.declare_war_with_allies("GER", "ENG"));
+
+        let shared_zone = sim
+            .naval()
+            .ships
+            .values()
+            .find(|s| s.owner_tag == "ENG")
+            .unwrap()
+            .sea_zone;
+        let ger_ids: Vec<u64> = sim
+            .naval()
+            .ships
+            .values()
+            .filter(|s| s.owner_tag == "GER")
+            .map(|s| s.id)
+            .collect();
+        for id in ger_ids {
+            sim.naval_mut()
+                .set_mission(id, NavalMission::ConvoyRaid, Some(shared_zone));
+        }
+
+        sim.step_hours(24 * 4);
+        assert!(sim.naval().total_naval_battles > 0);
+        assert!(sim.naval().total_convoy_raids > 0);
+        assert!(sim.naval().sea_control.contains_key(&shared_zone));
+    }
+
+    #[test]
+    fn year_long_full_world_stress_determinism() {
+        let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
+        let aicfg = load_ai_config();
+        let gencfg = load_generals_config();
+        let tmplcfg = load_templates_config();
+        let deccfg = load_decisions_config();
+        let aircfg = load_air_config();
+        let navcfg = load_naval_config();
+
+        let mut sim_a = SimWorld::new(&gcfg, 1936);
+        sim_a.initialize_world(&map, &ecfg, &mcfg);
+        sim_a.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+        sim_a.initialize_ai(&aicfg);
+        sim_a.initialize_command(&map, &gencfg);
+        sim_a.initialize_templates(&map, &tmplcfg);
+        sim_a.initialize_decisions(&deccfg);
+        sim_a.initialize_air(&aircfg);
+        sim_a.initialize_naval(&navcfg);
+        sim_a.set_player_tag("USA");
+
+        // Advance half a year (183 days), save, reload, then finish 1936 (366 days total).
+        sim_a.step_hours(24 * 183);
+        let save_bytes = encode_save(&sim_a.to_save()).expect("encode mid-year save");
+        let loaded = decode_save(&save_bytes).expect("decode mid-year save");
+
+        let mut sim_b = SimWorld::new(&gcfg, 999);
+        sim_b.initialize_world(&map, &ecfg, &mcfg);
+        sim_b.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+        sim_b.initialize_ai(&aicfg);
+        sim_b.initialize_command(&map, &gencfg);
+        sim_b.initialize_templates(&map, &tmplcfg);
+        sim_b.initialize_decisions(&deccfg);
+        sim_b.initialize_air(&aircfg);
+        sim_b.initialize_naval(&navcfg);
+        sim_b.set_player_tag("USA");
+        sim_b.load_save(loaded);
+
+        sim_a.step_hours(24 * 183);
+        sim_b.step_hours(24 * 183);
+
+        assert_eq!(sim_a.clock().date, GameDate::new(1937, 1, 1, 0));
+        assert_eq!(sim_a.clock(), sim_b.clock());
+        assert_eq!(sim_a.military().controllers, sim_b.military().controllers);
+        assert_eq!(sim_a.economy().countries, sim_b.economy().countries);
+        assert_eq!(sim_a.air(), sim_b.air());
+        assert_eq!(sim_a.naval(), sim_b.naval());
+        assert!(sim_a.ai().decisions_made > 0);
+        assert!(
+            sim_a
+                .events()
+                .fired_events
+                .contains("remilitarize_rhineland")
+        );
     }
 }

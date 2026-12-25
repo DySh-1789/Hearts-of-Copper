@@ -238,6 +238,8 @@ pub struct EconomyState {
     pub pending_spawns: Vec<(String, String, Option<u32>)>,
     /// Completed air wing items `(owner_tag, item_id, target_province)` awaiting deployment.
     pub pending_air_spawns: Vec<(String, String, Option<u32>)>,
+    /// Completed warship items `(owner_tag, item_id, target_province)` awaiting commissioning.
+    pub pending_naval_spawns: Vec<(String, String, Option<u32>)>,
     /// Set when a naval port finishes so military dockyard totals recompute cleanly.
     pub pending_port_recompute: bool,
 }
@@ -391,6 +393,7 @@ impl EconomyState {
             days_simulated: 0,
             pending_spawns: Vec::new(),
             pending_air_spawns: Vec::new(),
+            pending_naval_spawns: Vec::new(),
             pending_port_recompute: false,
         }
     }
@@ -657,6 +660,12 @@ impl EconomyState {
                     } else if hoc_data::air::AirWingKind::from_production_item(&item_id).is_some() {
                         self.pending_air_spawns
                             .push((tag.clone(), item_id, done.target_province));
+                    } else if hoc_data::naval::ShipKind::from_production_item(&item_id).is_some() {
+                        self.pending_naval_spawns.push((
+                            tag.clone(),
+                            item_id,
+                            done.target_province,
+                        ));
                     } else {
                         spawned_units.push((tag.clone(), item_id, done.target_province));
                     }

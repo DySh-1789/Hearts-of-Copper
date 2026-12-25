@@ -123,6 +123,41 @@
             manpower_thousands: 4,
             adds_province_ic: 0,
         ),
+        (
+            id: "destroyer_ship",
+            name_key: "nav-ship-dd",
+            cost_ic_days: 420,
+            manpower_thousands: 1,
+            adds_province_ic: 0,
+        ),
+        (
+            id: "cruiser_ship",
+            name_key: "nav-ship-cl",
+            cost_ic_days: 780,
+            manpower_thousands: 2,
+            adds_province_ic: 0,
+        ),
+        (
+            id: "battleship_ship",
+            name_key: "nav-ship-bb",
+            cost_ic_days: 1600,
+            manpower_thousands: 3,
+            adds_province_ic: 0,
+        ),
+        (
+            id: "submarine_ship",
+            name_key: "nav-ship-ss",
+            cost_ic_days: 480,
+            manpower_thousands: 1,
+            adds_province_ic: 0,
+        ),
+        (
+            id: "carrier_ship",
+            name_key: "nav-ship-cv",
+            cost_ic_days: 1850,
+            manpower_thousands: 4,
+            adds_province_ic: 0,
+        ),
     ],
     country_profiles: {
         "GER": (

@@ -9,6 +9,7 @@ pub mod generals;
 pub mod loc;
 pub mod map;
 pub mod military;
+pub mod naval;
 pub mod tech;
 pub mod templates;
 

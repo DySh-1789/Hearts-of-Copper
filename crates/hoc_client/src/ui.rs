@@ -267,6 +267,22 @@ pub fn draw_hud_system(
                         {
                             sfx.play(UiSfx::CopperClick);
                         }
+                        let ship_cnt = sim.0.naval().ships_for_country(&ui_state.player_tag);
+                        if ui
+                            .toggle_value(
+                                &mut ui_state.show_navy,
+                                format!("{} ({ship_cnt})", loc.0.t("hud-panel-navy")),
+                            )
+                            .clicked()
+                        {
+                            sfx.play(UiSfx::CopperClick);
+                        }
+                        if ui
+                            .toggle_value(&mut ui_state.show_ledger, loc.0.t("hud-panel-ledger"))
+                            .clicked()
+                        {
+                            sfx.play(UiSfx::CopperClick);
+                        }
                         if ui
                             .toggle_value(
                                 &mut ui_state.show_decisions,
@@ -460,6 +476,12 @@ pub fn draw_hud_system(
     }
     if ui_state.show_air {
         draw_air_window(ctx, &mut sim, &loc, &mut ui_state, state, &mut sfx);
+    }
+    if ui_state.show_navy {
+        draw_navy_window(ctx, &mut sim, &loc, &mut ui_state, state, &mut sfx);
+    }
+    if ui_state.show_ledger {
+        draw_ledger_window(ctx, &sim, &loc, &mut ui_state, &mut sfx);
     }
     if ui_state.show_decisions {
         draw_decisions_window(ctx, &mut sim, &loc, &mut ui_state, &mut sfx);
@@ -3333,4 +3355,212 @@ fn draw_air_window(
             Err(e) => ui_state.last_status = Some(e.to_string()),
         }
     }
+}
+
+fn draw_navy_window(
+    ctx: &egui::Context,
+    sim: &mut SimResource,
+    loc: &LocResource,
+    ui_state: &mut UiState,
+    map_state: &MapState,
+    sfx: &mut SfxQueue,
+) {
+    let ptag = ui_state.player_tag.clone();
+    let selected_sea = map_state.selected.filter(|&pid| {
+        map_state
+            .data
+            .provinces
+            .get((pid - 1) as usize)
+            .is_some_and(|p| p.kind == ProvinceKind::Sea)
+    });
+    let ships: Vec<_> = sim
+        .0
+        .naval()
+        .ships
+        .values()
+        .filter(|s| s.owner_tag == ptag)
+        .cloned()
+        .collect();
+    let battles = sim.0.naval().total_naval_battles;
+    let raids = sim.0.naval().total_convoy_raids;
+    let sunk = sim.0.naval().ships_sunk.get(&ptag).copied().unwrap_or(0);
+
+    let mut cycle_mis: Option<(u64, hoc_sim::NavalMission)> = None;
+    let mut move_zone: Option<(u64, u32)> = None;
+    let mut queue_item: Option<&'static str> = None;
+
+    egui::Window::new(loc.0.t("nav-title"))
+        .default_width(440.0)
+        .default_height(380.0)
+        .frame(theme::copper_panel_frame())
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    palette::COPPER_GLOW,
+                    format!("{}: {}", loc.0.t("nav-fleet"), ships.len()),
+                );
+                ui.separator();
+                ui.small(format!("{}: {battles}", loc.0.t("nav-battles")));
+                ui.small(format!("{}: {raids}", loc.0.t("nav-raids")));
+                ui.small(format!("{}: {sunk}", loc.0.t("nav-sunk")));
+            });
+            ui.horizontal(|ui| {
+                for kind in hoc_data::naval::ShipKind::ALL {
+                    if ui
+                        .small_button(format!("+{}", loc.0.t(kind.loc_key())))
+                        .clicked()
+                    {
+                        queue_item = Some(kind.production_item_id());
+                    }
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                if ships.is_empty() {
+                    ui.colored_label(palette::MUTED_TEXT, loc.0.t("nav-empty"));
+                }
+                for s in &ships {
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(
+                                palette::COPPER_BRIGHT,
+                                format!("{} ({})", s.name, loc.0.t(s.kind.loc_key())),
+                            );
+                            ui.small(format!(
+                                "HP {}  {} {}",
+                                s.hp.to_num::<i32>(),
+                                loc.0.t("army-org"),
+                                s.org.to_num::<i32>()
+                            ));
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.small_button(loc.0.t(s.mission.loc_key())).clicked() {
+                                cycle_mis = Some((s.id, s.mission.next()));
+                            }
+                            ui.small(format!("{}: #{}", loc.0.t("nav-zone"), s.sea_zone));
+                            if let Some(z) = selected_sea
+                                && ui.small_button(loc.0.t("nav-move-here")).clicked()
+                            {
+                                move_zone = Some((s.id, z));
+                            }
+                        });
+                    });
+                }
+            });
+        });
+
+    if let Some((id, next_mis)) = cycle_mis {
+        sim.0.naval_mut().set_mission(id, next_mis, None);
+        sfx.play(UiSfx::CopperClick);
+    }
+    if let Some((id, z)) = move_zone {
+        if let Some(s) = sim.0.naval_mut().ships.get_mut(&id) {
+            s.sea_zone = z;
+        }
+        sfx.play(UiSfx::CopperClick);
+    }
+    if let Some(item_id) = queue_item {
+        match sim.0.economy_mut().enqueue_production(&ptag, item_id, None) {
+            Ok(id) => {
+                sfx.play(UiSfx::CopperClick);
+                ui_state.last_status = Some(format!("{} #{id}", loc.0.t("status-queued")));
+            }
+            Err(e) => ui_state.last_status = Some(e.to_string()),
+        }
+    }
+}
+
+fn draw_ledger_window(
+    ctx: &egui::Context,
+    sim: &SimResource,
+    loc: &LocResource,
+    ui_state: &mut UiState,
+    sfx: &mut SfxQueue,
+) {
+    let econ = sim.0.economy();
+    let mil = sim.0.military();
+    let air = sim.0.air();
+    let naval = sim.0.naval();
+    let dip = sim.0.diplomacy();
+    let stats = sim.0.stats();
+
+    let mut rows: Vec<(String, i64, u32, u32, u32, u32, u32)> = econ
+        .countries
+        .iter()
+        .map(|(tag, ce)| {
+            let ic = ce.effective_ic.to_num::<i64>();
+            let divs = mil.divisions_for_country(tag) as u32;
+            let wings = air.wings_for_country(tag);
+            let ships = naval.ships_for_country(tag);
+            let losses = stats.divisions_lost.get(tag).copied().unwrap_or(0);
+            let vp: u32 = dip
+                .victory_points
+                .iter()
+                .filter(|(pid, _)| mil.controllers.get(pid).map(String::as_str) == Some(tag))
+                .map(|(_, &v)| u32::from(v))
+                .sum();
+            (tag.clone(), ic, divs, wings, ships, vp, losses)
+        })
+        .collect();
+
+    match ui_state.ledger_sort_col {
+        1 => rows.sort_by_key(|r| (std::cmp::Reverse(r.2), r.0.clone())),
+        2 => rows.sort_by_key(|r| (std::cmp::Reverse(r.3), r.0.clone())),
+        3 => rows.sort_by_key(|r| (std::cmp::Reverse(r.4), r.0.clone())),
+        4 => rows.sort_by_key(|r| (std::cmp::Reverse(r.5), r.0.clone())),
+        5 => rows.sort_by_key(|r| (std::cmp::Reverse(r.6), r.0.clone())),
+        _ => rows.sort_by_key(|r| (std::cmp::Reverse(r.1), r.0.clone())),
+    }
+
+    egui::Window::new(loc.0.t("ldg-title"))
+        .default_width(540.0)
+        .default_height(400.0)
+        .frame(theme::copper_panel_frame())
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let cols = [
+                    (0u8, "hud-ic"),
+                    (1u8, "hud-divs"),
+                    (2u8, "air-wings"),
+                    (3u8, "nav-fleet"),
+                    (4u8, "sum-vp"),
+                    (5u8, "sum-losses"),
+                ];
+                for (idx, key) in cols {
+                    if ui
+                        .selectable_label(ui_state.ledger_sort_col == idx, loc.0.t(key))
+                        .clicked()
+                    {
+                        ui_state.ledger_sort_col = idx;
+                        sfx.play(UiSfx::CopperClick);
+                    }
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new("war_ledger_grid")
+                    .striped(true)
+                    .spacing([14.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.strong("TAG");
+                        ui.strong(loc.0.t("hud-ic"));
+                        ui.strong(loc.0.t("hud-divs"));
+                        ui.strong(loc.0.t("air-wings"));
+                        ui.strong(loc.0.t("nav-fleet"));
+                        ui.strong(loc.0.t("sum-vp"));
+                        ui.strong(loc.0.t("sum-losses"));
+                        ui.end_row();
+                        for (tag, ic, divs, wings, ships, vp, losses) in rows.iter().take(24) {
+                            ui.label(tag);
+                            ui.label(ic.to_string());
+                            ui.label(divs.to_string());
+                            ui.label(wings.to_string());
+                            ui.label(ships.to_string());
+                            ui.label(vp.to_string());
+                            ui.label(losses.to_string());
+                            ui.end_row();
+                        }
+                    });
+            });
+        });
 }

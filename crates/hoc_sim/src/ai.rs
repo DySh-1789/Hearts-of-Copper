@@ -345,6 +345,40 @@ impl AiState {
                             2
                         }
                     }
+                    "destroyer_ship" => {
+                        if military.dockyards.get(tag).copied().unwrap_or(0) >= 3 && oil >= 120 {
+                            30
+                        } else {
+                            3
+                        }
+                    }
+                    "cruiser_ship" => {
+                        if military.dockyards.get(tag).copied().unwrap_or(0) >= 4 && oil >= 150 {
+                            26
+                        } else {
+                            2
+                        }
+                    }
+                    "submarine_ship" => {
+                        if at_war
+                            && military.dockyards.get(tag).copied().unwrap_or(0) >= 3
+                            && oil >= 100
+                        {
+                            32
+                        } else {
+                            4
+                        }
+                    }
+                    "battleship_ship" | "carrier_ship" => {
+                        if base_ic >= 45
+                            && military.dockyards.get(tag).copied().unwrap_or(0) >= 6
+                            && oil >= 240
+                        {
+                            20
+                        } else {
+                            1
+                        }
+                    }
                     _ => 40,
                 };
                 base_w.saturating_add(army_urgency)
