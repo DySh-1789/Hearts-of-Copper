@@ -97,8 +97,8 @@ fn main() {
             .expect("default economy_config.ron must be valid");
     let sim = SimWorld::new(&default_cfg, 1936);
 
-    App::new()
-        .insert_resource(ClearColor(Color::srgb(0.06, 0.14, 0.24)))
+    let mut app = App::new();
+    app.insert_resource(ClearColor(Color::srgb(0.06, 0.14, 0.24)))
         .add_plugins((
             DefaultPlugins.set(WindowPlugin {
                 primary_window: Some(Window {
@@ -134,17 +134,29 @@ fn main() {
                 map::map_pick_and_sync_system,
             ),
         )
-        .add_systems(EguiPrimaryContextPass, ui::draw_hud_system)
-        .run();
+        .add_systems(EguiPrimaryContextPass, ui::draw_hud_system);
+
+    map::register_world_map_shader(&mut app);
+    app.run();
 }
 
 fn inspector_is_open(state: Res<InspectorOpen>) -> bool {
     state.0
 }
 
-fn setup_system(mut commands: Commands, asset_server: Res<AssetServer>) {
+fn setup_system(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    mut cfg_assets: ResMut<Assets<GameConfigAsset>>,
+) {
     commands.spawn(Camera2d);
-    let handle: Handle<GameConfigAsset> = asset_server.load("data/game_config.ron");
+    let handle = if std::path::Path::new("assets/data/game_config.ron").exists() {
+        asset_server.load("data/game_config.ron")
+    } else {
+        let cfg = GameConfig::from_ron_str(include_str!("../../../assets/data/game_config.ron"))
+            .expect("embedded game_config.ron must be valid");
+        cfg_assets.add(GameConfigAsset(cfg))
+    };
     commands.insert_resource(ConfigHandle(handle));
 }
 

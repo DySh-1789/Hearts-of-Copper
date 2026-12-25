@@ -93,26 +93,27 @@ jobs:
           $sha = "${{ github.sha }}"
           $shortSha = $sha.Substring(0, 7)
           $isTag = "${{ github.ref_type }}" -eq "tag"
+          $files = @("dist/hearts-of-copper/hoc_client.exe", "dist/hearts-of-copper-windows.zip")
           if ($isTag) {
             $tag = "${{ github.ref_name }}"
             $title = "Hearts of Copper $tag"
-            $notes = "Windows release build for tag ``$tag`` (commit ``$shortSha``). Extract the zip and run ``hoc_client.exe`` next to the ``assets/`` folder."
+            $notes = "Windows release build for tag ``$tag`` (commit ``$shortSha``).`n`n- **``hoc_client.exe``** — standalone executable (assets embedded, just download and run!).`n- **``hearts-of-copper-windows.zip``** — full bundle with ``hoc_tools.exe`` and external ``assets/`` folder for modding."
             gh release view $tag *> $null
             if ($LASTEXITCODE -eq 0) {
-              gh release upload $tag dist/hearts-of-copper-windows.zip --clobber
+              gh release upload $tag $files --clobber
             } else {
-              gh release create $tag dist/hearts-of-copper-windows.zip --target $sha --title $title --notes $notes
+              gh release create $tag $files --target $sha --title $title --notes $notes
             }
           } else {
             $tag = "dev-latest"
             $title = "Hearts of Copper (dev-latest · $shortSha)"
             $commitMsg = git log -1 --pretty=%s
-            $notes = "Automatic Windows release build from ``main`` (commit ``$shortSha``): $commitMsg`n`nExtract the zip and run ``hoc_client.exe`` next to the ``assets/`` folder."
+            $notes = "Automatic Windows release build from ``main`` (commit ``$shortSha``): $commitMsg`n`n- **``hoc_client.exe``** — standalone executable (assets embedded, just download and run!).`n- **``hearts-of-copper-windows.zip``** — full bundle with ``hoc_tools.exe`` and external ``assets/`` folder for modding."
             gh release view $tag *> $null
             if ($LASTEXITCODE -eq 0) {
               gh release edit $tag --target $sha --title $title --notes $notes --latest
-              gh release upload $tag dist/hearts-of-copper-windows.zip --clobber
+              gh release upload $tag $files --clobber
             } else {
-              gh release create $tag dist/hearts-of-copper-windows.zip --target $sha --title $title --notes $notes --latest
+              gh release create $tag $files --target $sha --title $title --notes $notes --latest
             }
           }

@@ -1,7 +1,10 @@
 use std::collections::HashMap;
+use std::path::Path;
 
-use bevy::asset::RenderAssetUsages;
-use bevy::image::{ImageLoaderSettings, ImageSampler, TextureFormatPixelInfo};
+use bevy::asset::{RenderAssetUsages, load_internal_asset, uuid_handle};
+use bevy::image::{
+    CompressedImageFormats, ImageLoaderSettings, ImageSampler, ImageType, TextureFormatPixelInfo,
+};
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
@@ -15,6 +18,19 @@ use hoc_sim::{EconomyState, SimFixed};
 use serde::Deserialize;
 
 use crate::{EconConfigFallback, SimResource};
+
+/// Embedded shader handle so `hoc_client.exe` works standalone without `assets/shaders/`.
+pub const WORLD_MAP_SHADER_HANDLE: Handle<Shader> =
+    uuid_handle!("9c1b2f3d-4e5a-6b7c-8d9e-0f1a2b3c4d5e");
+
+pub fn register_world_map_shader(app: &mut App) {
+    load_internal_asset!(
+        app,
+        WORLD_MAP_SHADER_HANDLE,
+        "../../../assets/shaders/world_map.wgsl",
+        Shader::from_wgsl
+    );
+}
 
 /// Bevy asset wrapper for `assets/map/world_map.ron`.
 #[derive(Asset, TypePath, Debug, Clone, Deserialize)]
@@ -77,7 +93,7 @@ pub struct WorldMapMaterial {
 
 impl Material2d for WorldMapMaterial {
     fn fragment_shader() -> ShaderRef {
-        "shaders/world_map.wgsl".into()
+        ShaderRef::Handle(WORLD_MAP_SHADER_HANDLE)
     }
 }
 
@@ -133,15 +149,42 @@ impl MapState {
     }
 }
 
-pub fn load_map_assets(mut commands: Commands, asset_server: Res<AssetServer>) {
-    let meta = asset_server.load::<WorldMapAsset>("map/world_map.ron");
-    let bitmap = asset_server
-        .load_builder()
-        .with_settings::<ImageLoaderSettings>(|settings| {
-            settings.is_srgb = false;
-            settings.sampler = ImageSampler::nearest();
-        })
-        .load::<Image>("map/provinces.png");
+pub fn load_map_assets(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    mut meta_assets: ResMut<Assets<WorldMapAsset>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    // Load from disk when `assets/` is present (modding + hot-reload), else fall back to embedded bytes.
+    let meta = if Path::new("assets/map/world_map.ron").exists() {
+        asset_server.load::<WorldMapAsset>("map/world_map.ron")
+    } else {
+        let data = WorldMapData::from_ron_str(include_str!("../../../assets/map/world_map.ron"))
+            .expect("embedded world_map.ron must be valid");
+        meta_assets.add(WorldMapAsset(data))
+    };
+
+    let bitmap = if Path::new("assets/map/provinces.png").exists() {
+        asset_server
+            .load_builder()
+            .with_settings::<ImageLoaderSettings>(|settings| {
+                settings.is_srgb = false;
+                settings.sampler = ImageSampler::nearest();
+            })
+            .load::<Image>("map/provinces.png")
+    } else {
+        let img = Image::from_buffer(
+            include_bytes!("../../../assets/map/provinces.png"),
+            ImageType::Extension("png"),
+            CompressedImageFormats::NONE,
+            false,
+            ImageSampler::nearest(),
+            RenderAssetUsages::MAIN_WORLD,
+        )
+        .expect("embedded provinces.png must decode");
+        images.add(img)
+    };
+
     commands.insert_resource(PendingMapAssets { meta, bitmap });
 }
 
