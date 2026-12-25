@@ -29,6 +29,20 @@ impl TerrainType {
             TerrainType::Ocean => [38, 78, 120],
         }
     }
+
+    /// Fluent localization key for this terrain category.
+    pub fn loc_key(self) -> &'static str {
+        match self {
+            TerrainType::Plains => "terrain-plains",
+            TerrainType::Forest => "terrain-forest",
+            TerrainType::Hills => "terrain-hills",
+            TerrainType::Mountain => "terrain-mountain",
+            TerrainType::Desert => "terrain-desert",
+            TerrainType::Marsh => "terrain-marsh",
+            TerrainType::Urban => "terrain-urban",
+            TerrainType::Ocean => "terrain-ocean",
+        }
+    }
 }
 
 /// Distinguishes walkable land provinces from maritime sea zones.

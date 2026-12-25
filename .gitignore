@@ -3,3 +3,6 @@
 .DS_Store
 Thumbs.db
 *.log
+/saves/
+*.hoc
+*.hoc.tmp

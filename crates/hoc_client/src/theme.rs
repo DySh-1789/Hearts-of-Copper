@@ -128,7 +128,7 @@ pub fn telegraph_frame() -> egui::Frame {
 }
 
 /// Draws a vintage brass-and-copper circular World Tension dial gauge.
-pub fn draw_tension_gauge(ui: &mut egui::Ui, tension: u8) {
+pub fn draw_tension_gauge(ui: &mut egui::Ui, tension: u8, label: &str) {
     let size = egui::vec2(38.0, 38.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
     let painter = ui.painter();
@@ -173,7 +173,7 @@ pub fn draw_tension_gauge(ui: &mut egui::Ui, tension: u8) {
         egui::FontId::monospace(8.5),
         palette::CREAM_TEXT,
     );
-    resp.on_hover_text(format!("World Tension: {tension}%"));
+    resp.on_hover_text(format!("{label}: {tension}%"));
 }
 
 /// Draws crisp geometric NATO tactical unit symbols inside a counter box (zero tofu glyphs).

@@ -33,7 +33,11 @@ pub use events::EventsState;
 pub use graph::{ProvinceGraph, ProvinceId};
 pub use math::{SimFixed, SimRng};
 pub use military::{Battle, Division, MilitaryState, ProvinceNavInfo};
-pub use save::{SAVE_FORMAT_VERSION, SaveError, SaveGame, decode_save, encode_save};
+pub use save::{
+    SAVE_FILE_EXT, SAVE_FORMAT_VERSION, SaveError, SaveGame, SaveMetadata, decode_save,
+    delete_save_file, encode_save, list_save_files, load_from_file, sanitize_slot_name,
+    save_path_for_slot, save_to_file,
+};
 pub use tech::{ActiveResearch, CountryTech, TechModifiers, TechState};
 
 /// Active player tag used so historical events pop up interactively for the human player
@@ -658,5 +662,52 @@ mod tests {
             final_a < init_a,
             "GER AI should capture at least one undefended POL province (before={init_a}, after={final_a})"
         );
+    }
+
+    #[test]
+    fn full_world_save_load_preserves_determinism() {
+        let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
+        let aicfg = load_ai_config();
+
+        let mut sim_orig = SimWorld::new(&gcfg, 7777);
+        sim_orig.initialize_world(&map, &ecfg, &mcfg);
+        sim_orig.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+        sim_orig.initialize_ai(&aicfg);
+        sim_orig.set_player_tag("USA");
+        assert!(sim_orig.declare_war_with_allies("GER", "POL"));
+        sim_orig.step_hours(24 * 10);
+
+        // Save mid-war with AI, economy, research, events, and supply active.
+        let bytes = encode_save(&sim_orig.to_save()).expect("encode full world save");
+        let loaded_save = decode_save(&bytes).expect("decode full world save");
+
+        let mut sim_loaded = SimWorld::new(&gcfg, 1);
+        sim_loaded.initialize_world(&map, &ecfg, &mcfg);
+        sim_loaded.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+        sim_loaded.initialize_ai(&aicfg);
+        sim_loaded.set_player_tag("USA");
+        sim_loaded.load_save(loaded_save);
+
+        // Advance both worlds another 10 days and verify exact bit-for-bit equality.
+        sim_orig.step_hours(24 * 10);
+        sim_loaded.step_hours(24 * 10);
+
+        assert_eq!(sim_orig.clock(), sim_loaded.clock());
+        assert_eq!(
+            sim_orig.military().controllers,
+            sim_loaded.military().controllers
+        );
+        assert_eq!(
+            sim_orig.military().divisions,
+            sim_loaded.military().divisions
+        );
+        assert_eq!(sim_orig.economy().countries, sim_loaded.economy().countries);
+        assert_eq!(
+            sim_orig.diplomacy().world_tension,
+            sim_loaded.diplomacy().world_tension
+        );
+        assert_eq!(sim_orig.events().flags, sim_loaded.events().flags);
+        assert_eq!(sim_orig.tech().countries, sim_loaded.tech().countries);
+        assert_eq!(sim_orig.ai().decisions_made, sim_loaded.ai().decisions_made);
     }
 }

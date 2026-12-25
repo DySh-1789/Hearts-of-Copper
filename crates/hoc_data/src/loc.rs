@@ -53,6 +53,26 @@ impl Localizer {
         )
     }
 
+    /// Prefers external `assets/localization/{en,ru}/main.ftl` files on disk for modding,
+    /// falling back to the embedded tables for standalone executables.
+    pub fn with_disk_or_defaults() -> Result<Self, DataError> {
+        let en_disk = std::fs::read_to_string("assets/localization/en/main.ftl").ok();
+        let ru_disk = std::fs::read_to_string("assets/localization/ru/main.ftl").ok();
+        let en_src = en_disk
+            .as_deref()
+            .unwrap_or(include_str!("../../../assets/localization/en/main.ftl"));
+        let ru_src = ru_disk
+            .as_deref()
+            .unwrap_or(include_str!("../../../assets/localization/ru/main.ftl"));
+        match Self::from_ftl_sources(en_src, ru_src) {
+            Ok(loc) => Ok(loc),
+            Err(err) => {
+                tracing::warn!(%err, "failed to parse disk localization files; using embedded defaults");
+                Self::with_defaults()
+            }
+        }
+    }
+
     pub fn locale(&self) -> Locale {
         self.active
     }
@@ -142,5 +162,33 @@ mod tests {
     fn returns_key_when_missing() {
         let loc = Localizer::with_defaults().expect("default ftl files must parse");
         assert_eq!(loc.t("does-not-exist"), "does-not-exist");
+    }
+
+    #[test]
+    fn en_and_ru_ftl_have_identical_keys() {
+        let extract = |src: &str| -> std::collections::BTreeSet<String> {
+            src.lines()
+                .filter_map(|line| {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        return None;
+                    }
+                    let (k, _) = trimmed.split_once('=')?;
+                    let key = k.trim();
+                    if !key.is_empty()
+                        && key
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                    {
+                        Some(key.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let en = extract(include_str!("../../../assets/localization/en/main.ftl"));
+        let ru = extract(include_str!("../../../assets/localization/ru/main.ftl"));
+        assert_eq!(en, ru, "EN and RU localization key sets must match 1:1");
     }
 }

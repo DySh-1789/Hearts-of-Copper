@@ -7,7 +7,7 @@ pub struct LocResource(pub Localizer);
 
 impl Default for LocResource {
     fn default() -> Self {
-        let localizer = Localizer::with_defaults()
+        let localizer = Localizer::with_disk_or_defaults()
             .expect("built-in assets/localization/{en,ru}/main.ftl files must parse");
         Self(localizer)
     }

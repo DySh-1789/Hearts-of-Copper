@@ -17,11 +17,18 @@ use hoc_data::economy::EconomyConfig;
 use hoc_data::events::EventsConfig;
 use hoc_data::military::MilitaryConfig;
 use hoc_data::tech::TechConfig;
-use hoc_sim::{ResourceKind, SimWorld};
+use hoc_sim::{
+    ResourceKind, SaveMetadata, SimWorld, delete_save_file, list_save_files, load_from_file,
+    sanitize_slot_name, save_path_for_slot, save_to_file,
+};
 use serde::Deserialize;
 
 use loc::LocResource;
-use map::{WorldMapAsset, WorldMapMaterial};
+use map::{MapState, WorldMapAsset, WorldMapMaterial};
+
+pub const SAVES_DIR: &str = "saves";
+pub const QUICKSAVE_SLOT: &str = "quicksave";
+pub const AUTOSAVE_SLOT: &str = "autosave";
 
 /// Bevy asset wrapper for `assets/data/game_config.ron` with hot-reload support.
 #[derive(Asset, TypePath, Debug, Clone, Deserialize)]
@@ -85,7 +92,7 @@ pub struct SimResource(pub SimWorld);
 #[derive(Resource, Default)]
 pub struct InspectorOpen(pub bool);
 
-/// Interactive UI panel toggles and draft form values for economy/production/trade/army/stage5.
+/// Interactive UI panel toggles and draft form values for economy/production/trade/army/stage5-7.
 #[derive(Resource)]
 pub struct UiState {
     pub player_tag: String,
@@ -96,6 +103,7 @@ pub struct UiState {
     pub show_dip: bool,
     pub show_tech: bool,
     pub show_events: bool,
+    pub show_saves: bool,
     pub selected_divs: Vec<u64>,
     pub draft_consumer: u8,
     pub draft_production: u8,
@@ -107,6 +115,11 @@ pub struct UiState {
     pub trade_import_kind: ResourceKind,
     pub trade_import_amt: u32,
     pub dip_target: String,
+    pub save_slot_name: String,
+    pub autosave_monthly: bool,
+    pub last_autosave_key: (i32, u8),
+    pub save_list: Vec<SaveMetadata>,
+    pub save_list_dirty: bool,
     pub last_status: Option<String>,
 }
 
@@ -121,6 +134,7 @@ impl Default for UiState {
             show_dip: false,
             show_tech: false,
             show_events: false,
+            show_saves: false,
             selected_divs: Vec::new(),
             draft_consumer: 24,
             draft_production: 56,
@@ -132,7 +146,93 @@ impl Default for UiState {
             trade_import_kind: ResourceKind::Oil,
             trade_import_amt: 10,
             dip_target: "POL".to_string(),
+            save_slot_name: "campaign_1936".to_string(),
+            autosave_monthly: true,
+            last_autosave_key: (1936, 1),
+            save_list: Vec::new(),
+            save_list_dirty: true,
             last_status: None,
+        }
+    }
+}
+
+/// Saves the current simulation atomically to `saves/<slot>.hoc` and updates HUD status.
+pub fn save_game_to_slot(
+    sim: &SimWorld,
+    loc: &LocResource,
+    ui_state: &mut UiState,
+    raw_slot: &str,
+) {
+    let slot = sanitize_slot_name(raw_slot);
+    let path = save_path_for_slot(std::path::Path::new(SAVES_DIR), &slot);
+    let save = sim.to_save();
+    match save_to_file(&save, &path) {
+        Ok(()) => {
+            ui_state.save_list_dirty = true;
+            ui_state.last_status = Some(format!("{}: {slot}.hoc", loc.0.t("saves-saved-msg")));
+        }
+        Err(err) => {
+            tracing::error!(%err, ?path, "failed to save game");
+            ui_state.last_status = Some(format!("{}: {err}", loc.0.t("saves-error")));
+        }
+    }
+}
+
+/// Loads a `.hoc` save file into `SimWorld`, resets transient UI selections, and forces LUT refresh.
+pub fn load_game_from_path(
+    sim: &mut SimWorld,
+    loc: &LocResource,
+    ui_state: &mut UiState,
+    map_state: Option<&mut MapState>,
+    path: &std::path::Path,
+) {
+    if !path.exists() {
+        ui_state.last_status = Some(loc.0.t("saves-not-found"));
+        return;
+    }
+    match load_from_file(path) {
+        Ok(save) => {
+            let d = save.clock.date;
+            sim.load_save(save);
+            ui_state.selected_divs.clear();
+            ui_state.synced_tag.clear();
+            ui_state.last_autosave_key = (d.year, d.month);
+            if let Some(ms) = map_state {
+                ms.dirty_lut = true;
+                ms.last_control_rev = 0;
+                ms.last_econ_day = u64::MAX;
+            }
+            let slot = path.file_stem().and_then(|s| s.to_str()).unwrap_or("save");
+            ui_state.last_status = Some(format!("{}: {slot}.hoc", loc.0.t("saves-loaded-msg")));
+        }
+        Err(err) => {
+            tracing::error!(%err, ?path, "failed to load game");
+            ui_state.last_status = Some(format!("{}: {err}", loc.0.t("saves-error")));
+        }
+    }
+}
+
+/// Refreshes the cached save list in `UiState` from `./saves/`.
+pub fn refresh_save_list(ui_state: &mut UiState) {
+    ui_state.save_list = list_save_files(std::path::Path::new(SAVES_DIR));
+    ui_state.save_list_dirty = false;
+}
+
+/// Deletes a save file and schedules a list refresh.
+pub fn delete_saved_slot(loc: &LocResource, ui_state: &mut UiState, path: &std::path::Path) {
+    let slot = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("save")
+        .to_string();
+    match delete_save_file(path) {
+        Ok(()) => {
+            ui_state.save_list_dirty = true;
+            ui_state.last_status = Some(format!("{}: {slot}.hoc", loc.0.t("saves-deleted-msg")));
+        }
+        Err(err) => {
+            tracing::error!(%err, ?path, "failed to delete save file");
+            ui_state.last_status = Some(format!("{}: {err}", loc.0.t("saves-error")));
         }
     }
 }
@@ -208,7 +308,7 @@ fn main() {
             Update,
             (
                 toggle_inspector_system,
-                pause_hotkey_system,
+                utility_hotkeys_system,
                 advance_sim_system,
                 map::initialize_map_when_ready,
                 map::map_camera_system,
@@ -248,21 +348,74 @@ fn toggle_inspector_system(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<In
     }
 }
 
-fn pause_hotkey_system(
+#[allow(clippy::too_many_arguments)]
+fn utility_hotkeys_system(
     keys: Res<ButtonInput<KeyCode>>,
     mut contexts: EguiContexts,
     mut sim: ResMut<SimResource>,
+    loc: Res<LocResource>,
+    mut ui_state: ResMut<UiState>,
+    mut map_state: Option<ResMut<MapState>>,
 ) {
-    if contexts
+    let egui_wants_kb = contexts
         .ctx_mut()
         .map(|c| c.egui_wants_keyboard_input())
-        .unwrap_or(false)
-    {
+        .unwrap_or(false);
+
+    if keys.just_pressed(KeyCode::F5) && map_state.is_some() {
+        save_game_to_slot(&sim.0, &loc, &mut ui_state, QUICKSAVE_SLOT);
         return;
     }
+    if keys.just_pressed(KeyCode::F9) && map_state.is_some() {
+        let path = save_path_for_slot(std::path::Path::new(SAVES_DIR), QUICKSAVE_SLOT);
+        load_game_from_path(
+            &mut sim.0,
+            &loc,
+            &mut ui_state,
+            map_state.as_deref_mut(),
+            &path,
+        );
+        return;
+    }
+
+    if egui_wants_kb {
+        return;
+    }
+
     if keys.just_pressed(KeyCode::Space) {
         let paused = sim.0.clock().paused;
         sim.0.clock_mut().paused = !paused;
+    }
+    if keys.just_pressed(KeyCode::Equal) || keys.just_pressed(KeyCode::NumpadAdd) {
+        let lvl = sim.0.clock().speed.level().saturating_add(1);
+        sim.0.clock_mut().speed = hoc_sim::GameSpeed::new(lvl);
+    }
+    if keys.just_pressed(KeyCode::Minus) || keys.just_pressed(KeyCode::NumpadSubtract) {
+        let lvl = sim.0.clock().speed.level().saturating_sub(1);
+        sim.0.clock_mut().speed = hoc_sim::GameSpeed::new(lvl);
+    }
+    if keys.just_pressed(KeyCode::Escape) {
+        if ui_state.show_saves {
+            ui_state.show_saves = false;
+        } else if ui_state.show_events {
+            ui_state.show_events = false;
+        } else if ui_state.show_tech {
+            ui_state.show_tech = false;
+        } else if ui_state.show_dip {
+            ui_state.show_dip = false;
+        } else if ui_state.show_army {
+            ui_state.show_army = false;
+        } else if ui_state.show_trade {
+            ui_state.show_trade = false;
+        } else if ui_state.show_prod {
+            ui_state.show_prod = false;
+        } else if ui_state.show_econ {
+            ui_state.show_econ = false;
+        } else if !ui_state.selected_divs.is_empty() {
+            ui_state.selected_divs.clear();
+        } else if let Some(ms) = map_state.as_deref_mut() {
+            ms.selected = None;
+        }
     }
 }
 
@@ -270,6 +423,9 @@ fn advance_sim_system(
     time: Res<Time>,
     mut timer: ResMut<SimTickTimer>,
     mut sim: ResMut<SimResource>,
+    loc: Res<LocResource>,
+    mut ui_state: ResMut<UiState>,
+    map_state: Option<Res<MapState>>,
 ) {
     if sim.0.clock().paused {
         return;
@@ -277,5 +433,12 @@ fn advance_sim_system(
     if timer.0.tick(time.delta()).just_finished() {
         let hours = sim.0.clock().speed.hours_per_pulse();
         sim.0.step_hours(hours);
+        if ui_state.autosave_monthly && map_state.is_some() {
+            let d = sim.0.clock().date;
+            if (d.year, d.month) != ui_state.last_autosave_key {
+                ui_state.last_autosave_key = (d.year, d.month);
+                save_game_to_slot(&sim.0, &loc, &mut ui_state, AUTOSAVE_SLOT);
+            }
+        }
     }
 }

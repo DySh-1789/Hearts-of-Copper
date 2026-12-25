@@ -548,6 +548,7 @@ pub fn map_pick_and_sync_system(
     mut contexts: EguiContexts,
     map_state: Option<ResMut<MapState>>,
     mut sim: ResMut<SimResource>,
+    loc: Res<crate::loc::LocResource>,
     mut ui_state: ResMut<UiState>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<WorldMapMaterial>>,
@@ -627,7 +628,7 @@ pub fn map_pick_and_sync_system(
             if count > 0 {
                 ui_state.last_status = Some(format!("-> {pname} ({count})"));
             } else {
-                ui_state.last_status = Some(format!("Blocked: {pname}"));
+                ui_state.last_status = Some(format!("{}: {pname}", loc.0.t("status-move-blocked")));
             }
         }
     } else {

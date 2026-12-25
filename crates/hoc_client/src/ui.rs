@@ -76,7 +76,7 @@ pub fn draw_hud_system(
         };
         let painter = viewport_ui.painter();
         draw_country_labels(painter, camera, cam_gtf, cam_scale, state);
-        draw_military_map_overlay(painter, camera, cam_gtf, state, &sim, &ui_state);
+        draw_military_map_overlay(painter, camera, cam_gtf, state, &sim, &loc, &ui_state);
     }
 
     egui::Panel::top("hoc_top_bar")
@@ -209,6 +209,13 @@ pub fn draw_hud_system(
                             loc.0.t("hud-panel-events")
                         };
                         ui.toggle_value(&mut ui_state.show_events, ev_label);
+                        if ui
+                            .toggle_value(&mut ui_state.show_saves, loc.0.t("hud-panel-saves"))
+                            .clicked()
+                            && ui_state.show_saves
+                        {
+                            ui_state.save_list_dirty = true;
+                        }
                         ui.separator();
                         let ai_on = sim.0.ai().enabled;
                         let ai_decisions = sim.0.ai().decisions_made;
@@ -288,7 +295,11 @@ pub fn draw_hud_system(
                             }
                         });
                     });
-                    theme::draw_tension_gauge(ui, sim.0.diplomacy().world_tension);
+                    theme::draw_tension_gauge(
+                        ui,
+                        sim.0.diplomacy().world_tension,
+                        &loc.0.t("hud-tension-tooltip"),
+                    );
                 });
             });
         });
@@ -344,6 +355,9 @@ pub fn draw_hud_system(
     }
     if ui_state.show_events {
         draw_events_window(ctx, &sim, &loc);
+    }
+    if ui_state.show_saves {
+        draw_saves_window(ctx, &mut sim, &loc, &mut ui_state, state);
     }
     draw_pending_event_popup(ctx, &mut sim, &loc, state);
 
@@ -448,7 +462,10 @@ pub fn draw_hud_system(
                                 {
                                     sim.0.make_peace_treaty(&ptag, ctrl);
                                     state.dirty_lut = true;
-                                    ui_state.last_status = Some(format!("Peace: {ptag} - {ctrl}"));
+                                    ui_state.last_status = Some(format!(
+                                        "{}: {ptag} - {ctrl}",
+                                        loc.0.t("status-peace")
+                                    ));
                                 }
                             } else if !is_ally
                                 && ui
@@ -457,7 +474,8 @@ pub fn draw_hud_system(
                             {
                                 sim.0.declare_war_with_allies(&ptag, ctrl);
                                 state.dirty_lut = true;
-                                ui_state.last_status = Some(format!("War: {ptag} vs {ctrl}"));
+                                ui_state.last_status =
+                                    Some(format!("{}: {ptag} vs {ctrl}", loc.0.t("status-war")));
                             }
                             if !at_war && !is_ally {
                                 let acc_key = if has_acc {
@@ -478,7 +496,11 @@ pub fn draw_hud_system(
                     }
                 }
 
-                ui.label(format!("{}: {:?}", loc.0.t("prov-terrain"), prov.terrain));
+                ui.label(format!(
+                    "{}: {}",
+                    loc.0.t("prov-terrain"),
+                    loc.0.t(prov.terrain.loc_key())
+                ));
                 if prov.kind == ProvinceKind::Land {
                     let supplied = sim.0.military().supplied_provinces.contains(&pid);
                     let sup_key = if supplied {
@@ -502,11 +524,15 @@ pub fn draw_hud_system(
                     ));
                     ui.label(format!("{}: {}", loc.0.t("prov-ic"), pe.base_ic));
                     ui.label(format!(
-                        "{}: E:{} M:{} R:{} Oil:{}",
+                        "{}: {}:{} {}:{} {}:{} {}:{}",
                         loc.0.t("prov-deposits"),
+                        loc.0.t("hud-energy"),
                         pe.deposits.energy.to_num::<i64>(),
+                        loc.0.t("hud-metal"),
                         pe.deposits.metal.to_num::<i64>(),
+                        loc.0.t("hud-rares"),
                         pe.deposits.rares.to_num::<i64>(),
+                        loc.0.t("hud-oil"),
                         pe.deposits.oil.to_num::<i64>(),
                     ));
                 }
@@ -535,7 +561,11 @@ pub fn draw_hud_system(
                 }
 
                 if let Some(battle) = sim.0.military().battles.get(&pid) {
-                    let tag_amphib = if battle.is_amphibious { " [SEA]" } else { "" };
+                    let tag_amphib = if battle.is_amphibious {
+                        format!(" [{}]", loc.0.t("badge-sea"))
+                    } else {
+                        String::new()
+                    };
                     ui.colored_label(
                         egui::Color32::from_rgb(255, 118, 92),
                         format!(
@@ -624,6 +654,7 @@ fn draw_military_map_overlay(
     cam_gtf: &GlobalTransform,
     map_state: &MapState,
     sim: &SimResource,
+    loc: &LocResource,
     ui_state: &UiState,
 ) {
     let ref_x = cam_gtf.translation().x;
@@ -857,7 +888,11 @@ fn draw_military_map_overlay(
             egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 224, 128)),
             egui::StrokeKind::Outside,
         );
-        let label = if battle.is_amphibious { "AMP" } else { "BAT" };
+        let label = if battle.is_amphibious {
+            loc.0.t("badge-amp")
+        } else {
+            loc.0.t("badge-bat")
+        };
         painter.text(
             badge,
             egui::Align2::CENTER_CENTER,
@@ -966,10 +1001,10 @@ fn draw_army_window(
                     };
                     let mut flags = String::new();
                     if div.is_embarked {
-                        flags.push_str(" [SEA]");
+                        flags.push_str(&format!(" [{}]", loc.0.t("badge-sea")));
                     }
                     if div.in_combat {
-                        flags.push_str(" [BAT]");
+                        flags.push_str(&format!(" [{}]", loc.0.t("badge-bat")));
                     }
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
@@ -977,8 +1012,10 @@ fn draw_army_window(
                             ui.label(format!("@ {pname}{flags}"));
                         });
                         ui.label(format!(
-                            "STR: {} | ORG: {} | {sup_str}",
+                            "{}: {} | {}: {} | {sup_str}",
+                            loc.0.t("army-str"),
                             div.strength.to_num::<i64>(),
+                            loc.0.t("army-org"),
                             div.org.to_num::<i64>(),
                         ));
                         if !div.path.is_empty() {
@@ -1165,7 +1202,10 @@ fn draw_production_window(
                             .economy_mut()
                             .enqueue_production(&tag, &item.id, target_prov)
                         {
-                            Ok(id) => ui_state.last_status = Some(format!("Queued #{id}")),
+                            Ok(id) => {
+                                ui_state.last_status =
+                                    Some(format!("{} #{id}", loc.0.t("status-queued")))
+                            }
                             Err(e) => ui_state.last_status = Some(e.to_string()),
                         }
                     }
@@ -1289,7 +1329,9 @@ fn draw_trade_window(
                     ui_state.trade_import_kind,
                     ui_state.trade_import_amt,
                 ) {
-                    Ok(id) => ui_state.last_status = Some(format!("Trade #{id}")),
+                    Ok(id) => {
+                        ui_state.last_status = Some(format!("{} #{id}", loc.0.t("status-trade")))
+                    }
                     Err(e) => ui_state.last_status = Some(e.to_string()),
                 }
             }
@@ -1684,7 +1726,7 @@ fn draw_pending_event_popup(
         theme::telegraph_frame().show(ui, |ui| {
             ui.set_min_width(356.0);
             ui.label(
-                egui::RichText::new("SPECIAL DISPATCH  //  1936–1948")
+                egui::RichText::new(loc.0.t("ev-dispatch-header"))
                     .color(palette::COPPER_DIM)
                     .size(9.5)
                     .strong(),
@@ -1722,5 +1764,92 @@ fn draw_pending_event_popup(
     if let Some(idx) = chosen {
         sim.0.choose_event_option(&ev_id, idx);
         map_state.dirty_lut = true;
+    }
+}
+
+fn draw_saves_window(
+    ctx: &egui::Context,
+    sim: &mut SimResource,
+    loc: &LocResource,
+    ui_state: &mut UiState,
+    map_state: &mut MapState,
+) {
+    if ui_state.save_list_dirty {
+        crate::refresh_save_list(ui_state);
+    }
+
+    let mut action_save: Option<String> = None;
+    let mut action_load: Option<std::path::PathBuf> = None;
+    let mut action_delete: Option<std::path::PathBuf> = None;
+    let mut action_refresh = false;
+
+    egui::Window::new(loc.0.t("saves-title"))
+        .default_pos(egui::pos2(420.0, 120.0))
+        .default_width(360.0)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(loc.0.t("saves-slot-label"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut ui_state.save_slot_name).desired_width(150.0),
+                );
+                if ui.button(loc.0.t("saves-save")).clicked() {
+                    action_save = Some(ui_state.save_slot_name.clone());
+                }
+            });
+
+            ui.horizontal(|ui| {
+                if ui.button(loc.0.t("saves-quicksave")).clicked() {
+                    action_save = Some(crate::QUICKSAVE_SLOT.to_string());
+                }
+                if ui.button(loc.0.t("saves-quickload")).clicked() {
+                    let path = hoc_sim::save_path_for_slot(
+                        std::path::Path::new(crate::SAVES_DIR),
+                        crate::QUICKSAVE_SLOT,
+                    );
+                    action_load = Some(path);
+                }
+                if ui.small_button(loc.0.t("saves-refresh")).clicked() {
+                    action_refresh = true;
+                }
+            });
+
+            ui.checkbox(&mut ui_state.autosave_monthly, loc.0.t("saves-autosave"));
+            ui.separator();
+
+            if ui_state.save_list.is_empty() {
+                ui.weak(loc.0.t("saves-empty"));
+            } else {
+                let list_snap = ui_state.save_list.clone();
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for entry in &list_snap {
+                            let kb = entry.size_bytes.div_ceil(1024);
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{}.hoc", entry.slot));
+                                ui.weak(format!("{kb} KB"));
+                                if ui.small_button(loc.0.t("saves-load")).clicked() {
+                                    action_load = Some(entry.path.clone());
+                                }
+                                if ui.small_button(loc.0.t("saves-delete")).clicked() {
+                                    action_delete = Some(entry.path.clone());
+                                }
+                            });
+                        }
+                    });
+            }
+        });
+
+    if let Some(slot) = action_save {
+        crate::save_game_to_slot(&sim.0, loc, ui_state, &slot);
+    }
+    if let Some(path) = action_load {
+        crate::load_game_from_path(&mut sim.0, loc, ui_state, Some(map_state), &path);
+    }
+    if let Some(path) = action_delete {
+        crate::delete_saved_slot(loc, ui_state, &path);
+    }
+    if action_refresh {
+        crate::refresh_save_list(ui_state);
     }
 }
