@@ -461,8 +461,13 @@ impl EconomyState {
         false
     }
 
-    /// Runs one deterministic daily economic tick for all countries.
+    /// Runs one deterministic daily economic tick with zero external tech modifiers.
     pub fn step_day(&mut self) {
+        self.step_day_with_mods(&BTreeMap::new());
+    }
+
+    /// Runs one deterministic daily economic tick for all countries, applying tech bonuses.
+    pub fn step_day_with_mods(&mut self, tech_mods: &BTreeMap<String, crate::tech::TechModifiers>) {
         let Some(cfg) = self.config.clone() else {
             return;
         };
@@ -548,10 +553,12 @@ impl EconomyState {
             country.stockpile.metal -= active_ic * metal_rate;
             country.stockpile.rares -= active_ic * rares_rate;
 
-            // Satisfaction modifies industrial efficiency deterministically (0.80x .. 1.10x).
+            // Satisfaction and Industry tech modify industrial efficiency deterministically.
+            let tm = tech_mods.get(tag).copied().unwrap_or_default();
             let sat = country.avg_satisfaction();
             let sat_mult = (SimFixed::from_num(80) + sat * 3 / 10) / 100;
-            let eff_ic = (active_ic * sat_mult).max(SimFixed::ZERO);
+            let ic_tech_mult = SimFixed::from_num(100 + u32::from(tm.ic_efficiency_pct)) / 100;
+            let eff_ic = (active_ic * sat_mult * ic_tech_mult).max(SimFixed::ZERO);
             country.effective_ic = eff_ic;
 
             let req_consumer =
@@ -576,10 +583,11 @@ impl EconomyState {
                     (pop.satisfaction + sat_delta).clamp(SimFixed::ZERO, SimFixed::from_num(100));
             }
 
-            // Supplies production.
-            country.stockpile.supplies += ic_sup * supplies_rate;
+            // Supplies production (modified by Industry tech).
+            let sup_tech_mult = SimFixed::from_num(100 + u32::from(tm.supply_output_pct)) / 100;
+            country.stockpile.supplies += ic_sup * supplies_rate * sup_tech_mult;
 
-            // Daily manpower growth from population.
+            // Daily manpower growth from population (modified by mobilization tech).
             let total_pop_k: u64 = country
                 .pops
                 .iter()
@@ -587,7 +595,8 @@ impl EconomyState {
                 .sum::<u64>()
                 .max(prov_pop_k.get(tag).copied().unwrap_or(0));
             let pop_millions = SimFixed::from_num(total_pop_k) / 1000;
-            country.manpower_pool_k += pop_millions * mp_rate;
+            let mp_tech_mult = SimFixed::from_num(100 + u32::from(tm.manpower_growth_pct)) / 100;
+            country.manpower_pool_k += pop_millions * mp_rate * mp_tech_mult;
 
             // FIFO production queue execution.
             let mut budget = ic_prod;
@@ -720,9 +729,14 @@ fn derive_province_econ(
 }
 
 /// Fixed-order ECS system running once per game day at `00:00`.
-pub fn daily_economy_system(clock: Res<SimClock>, mut economy: ResMut<EconomyState>) {
+pub fn daily_economy_system(
+    clock: Res<SimClock>,
+    tech: Res<crate::tech::TechState>,
+    mut economy: ResMut<EconomyState>,
+) {
     if clock.date.hour == 0 {
-        economy.step_day();
+        let mods = tech.all_modifiers();
+        economy.step_day_with_mods(&mods);
     }
 }
 

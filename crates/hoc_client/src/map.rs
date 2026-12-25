@@ -14,10 +14,13 @@ use bevy::shader::ShaderRef;
 use bevy::sprite_render::{Material2d, MeshMaterial2d};
 use bevy_egui::EguiContexts;
 use hoc_data::map::{ProvinceKind, WorldMapData, pack_rgb};
-use hoc_sim::{EconomyState, MilitaryState, SimFixed};
+use hoc_sim::{DiplomacyState, EconomyState, MilitaryState, SimFixed};
 use serde::Deserialize;
 
-use crate::{EconConfigFallback, MilConfigFallback, SimResource, UiState};
+use crate::{
+    DipConfigFallback, EconConfigFallback, EvConfigFallback, MilConfigFallback, SimResource,
+    TechConfigFallback, UiState,
+};
 
 /// Embedded shader handle so `hoc_client.exe` works standalone without `assets/shaders/`.
 pub const WORLD_MAP_SHADER_HANDLE: Handle<Shader> =
@@ -213,6 +216,9 @@ pub fn initialize_map_when_ready(
     meta_assets: Res<Assets<WorldMapAsset>>,
     econ_cfg: Res<EconConfigFallback>,
     mil_cfg: Res<MilConfigFallback>,
+    dip_cfg: Res<DipConfigFallback>,
+    ev_cfg: Res<EvConfigFallback>,
+    tech_cfg: Res<TechConfigFallback>,
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<WorldMapMaterial>>,
@@ -308,8 +314,10 @@ pub fn initialize_map_when_ready(
     id_image.sampler = ImageSampler::nearest();
     let id_handle = images.add(id_image);
 
-    // Initialize deterministic graph + economy + military in the headless simulation.
+    // Initialize deterministic graph + economy + military + Stage 5 systems in the headless simulation.
     sim.0.initialize_world(&data, &econ_cfg.0, &mil_cfg.0);
+    sim.0
+        .initialize_stage5(&data, &dip_cfg.0, &ev_cfg.0, &tech_cfg.0);
 
     let lut_width = 256u32;
     let lut_height = 64u32;
@@ -317,6 +325,7 @@ pub fn initialize_map_when_ready(
         &data,
         sim.0.economy(),
         sim.0.military(),
+        sim.0.diplomacy(),
         lut_width,
         lut_height,
         MapMode::Political,
@@ -594,11 +603,7 @@ pub fn map_pick_and_sync_system(
             && !ui_state.selected_divs.is_empty()
             && let Some(dest_pid) = hit
         {
-            let graph = sim.0.province_graph().clone();
-            let count = sim
-                .0
-                .military_mut()
-                .order_move(&ui_state.selected_divs, dest_pid, &graph);
+            let count = sim.0.order_move(&ui_state.selected_divs, dest_pid);
             let pname = state
                 .data
                 .provinces
@@ -646,6 +651,7 @@ pub fn map_pick_and_sync_system(
             &state.data,
             sim.0.economy(),
             sim.0.military(),
+            sim.0.diplomacy(),
             256,
             64,
             state.mode,
@@ -670,10 +676,12 @@ pub fn map_pick_and_sync_system(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_lut_bytes(
     data: &WorldMapData,
     econ: &EconomyState,
     mil: &MilitaryState,
+    dip: &DiplomacyState,
     lut_width: u32,
     lut_height: u32,
     mode: MapMode,
@@ -775,22 +783,25 @@ fn build_lut_bytes(
                         && let Some(ctrl) = controller_tag
                     {
                         if ctrl == sel {
-                            [76, 178, 96]
+                            [76, 178, 96] // Selected country
                         } else if mil.are_at_war(sel, ctrl) {
-                            [198, 66, 62]
-                        } else if matches!(
-                            ctrl,
-                            "GER" | "SOV" | "ENG" | "FRA" | "ITA" | "USA" | "JAP"
-                        ) {
-                            [188, 156, 84]
+                            [198, 66, 62] // At war
+                        } else if dip.is_ally(sel, ctrl) {
+                            [88, 152, 212] // Same faction / ally
+                        } else if dip.has_access(ctrl, sel) {
+                            [108, 188, 172] // Military access granted
+                        } else if let Some(fid) = dip.country_faction(ctrl)
+                            && let Some(f) = dip.factions.get(fid)
+                        {
+                            f.color
                         } else {
                             [126, 128, 132]
                         }
-                    } else if matches!(
-                        controller_tag,
-                        Some("GER" | "SOV" | "ENG" | "FRA" | "ITA" | "USA" | "JAP")
-                    ) {
-                        [188, 156, 84]
+                    } else if let Some(ctrl) = controller_tag
+                        && let Some(fid) = dip.country_faction(ctrl)
+                        && let Some(f) = dip.factions.get(fid)
+                    {
+                        f.color
                     } else {
                         [126, 128, 132]
                     }

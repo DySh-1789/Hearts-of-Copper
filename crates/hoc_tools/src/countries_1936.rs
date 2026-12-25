@@ -135,6 +135,36 @@ pub fn mengjiang_def() -> CountryDef {
     c("MEN", "Mengjiang", [138, 174, 146], false)
 }
 
+/// Sinkiang (Xinjiang) clique under Sheng Shicai, carved out of `gwcode = 710`.
+pub fn sinkiang_def() -> CountryDef {
+    c("SIK", "Sinkiang", [112, 154, 114], false)
+}
+
+/// Xibei San Ma (Ma clique: Qinghai, Gansu, Ningxia), carved out of `gwcode = 710`.
+pub fn xibei_san_ma_def() -> CountryDef {
+    c("XSM", "Xibei San Ma", [94, 132, 168], false)
+}
+
+/// Shanxi clique under Yan Xishan, carved out of `gwcode = 710`.
+pub fn shanxi_def() -> CountryDef {
+    c("SHX", "Shanxi", [154, 118, 148], false)
+}
+
+/// Communist China (Yan'an / Shaan-Gan-Ning Soviet base area), carved out of `gwcode = 710`.
+pub fn prc_def() -> CountryDef {
+    c("PRC", "Communist China", [196, 62, 54], false)
+}
+
+/// Yunnan clique under Long Yun, carved out of `gwcode = 710`.
+pub fn yunnan_def() -> CountryDef {
+    c("YUN", "Yunnan", [108, 148, 96], false)
+}
+
+/// Guangxi clique (Liangguang: Guangxi & Guangdong), carved out of `gwcode = 710`.
+pub fn guangxi_def() -> CountryDef {
+    c("GXC", "Guangxi Clique", [92, 168, 154], false)
+}
+
 /// Returns true if `gwcode` represents the metropolitan homeland (for capital assignment).
 pub fn is_metropolitan_gwcode(gwcode: i32) -> bool {
     matches!(

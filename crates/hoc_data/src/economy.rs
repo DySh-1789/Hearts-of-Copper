@@ -30,6 +30,8 @@ pub struct ProductionItemDef {
     pub cost_ic_days: u32,
     pub manpower_thousands: u32,
     pub adds_province_ic: u16,
+    #[serde(default)]
+    pub requires_tech: Option<String>,
 }
 
 /// Starting economic profile override for a specific country tag.

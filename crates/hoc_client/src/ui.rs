@@ -3,14 +3,16 @@ use std::collections::{BTreeMap, HashMap};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use hoc_data::map::ProvinceKind;
+use hoc_data::tech::{TechBranch, TechEffect};
 use hoc_sim::{Division, GameSpeed, PopStratum, ResourceKind};
 
 use crate::loc::LocResource;
 use crate::map::{MapMode, MapState};
 use crate::{InspectorOpen, SimResource, UiState};
 
-const PLAYABLE_TAGS: [&str; 9] = [
-    "GER", "SOV", "ENG", "FRA", "ITA", "USA", "JAP", "MAN", "MEN",
+const PLAYABLE_TAGS: [&str; 16] = [
+    "GER", "SOV", "ENG", "FRA", "ITA", "USA", "JAP", "CHI", "MAN", "MEN", "GXC", "SHX", "PRC",
+    "XSM", "YUN", "SIK",
 ];
 
 fn res_label(kind: ResourceKind, loc: &LocResource) -> String {
@@ -44,7 +46,7 @@ pub fn draw_hud_system(
             .max_rect(ctx.viewport_rect()),
     );
 
-    // Sync slider drafts and clear stale selections whenever the active player country switches.
+    // Sync slider drafts, active SimPlayerTag, and clear stale selections on country switch.
     if ui_state.synced_tag != ui_state.player_tag
         && let Some(ce) = sim.0.economy().countries.get(&ui_state.player_tag)
     {
@@ -52,7 +54,9 @@ pub fn draw_hud_system(
         ui_state.draft_production = ce.production_share_pct;
         ui_state.draft_supplies = ce.supplies_share_pct;
         ui_state.selected_divs.clear();
-        ui_state.synced_tag = ui_state.player_tag.clone();
+        let new_tag = ui_state.player_tag.clone();
+        ui_state.synced_tag = new_tag.clone();
+        sim.0.set_player_tag(&new_tag);
     }
 
     // Draw movement arrows and division counters beneath floating HUD panels.
@@ -170,6 +174,25 @@ pub fn draw_hud_system(
             ui.toggle_value(&mut ui_state.show_prod, loc.0.t("hud-panel-production"));
             ui.toggle_value(&mut ui_state.show_trade, loc.0.t("hud-panel-trade"));
             ui.toggle_value(&mut ui_state.show_army, loc.0.t("hud-panel-army"));
+            ui.toggle_value(&mut ui_state.show_dip, loc.0.t("hud-panel-diplomacy"));
+            ui.toggle_value(&mut ui_state.show_tech, loc.0.t("hud-panel-tech"));
+            let ev_pending = sim.0.events().pending_player_events.len();
+            let ev_label = if ev_pending > 0 {
+                format!("{} ({ev_pending})", loc.0.t("hud-panel-events"))
+            } else {
+                loc.0.t("hud-panel-events")
+            };
+            ui.toggle_value(&mut ui_state.show_events, ev_label);
+            ui.separator();
+            let wt = sim.0.diplomacy().world_tension;
+            let wt_color = if wt >= 60 {
+                egui::Color32::from_rgb(245, 92, 82)
+            } else if wt >= 25 {
+                egui::Color32::from_rgb(242, 194, 88)
+            } else {
+                egui::Color32::from_rgb(164, 214, 152)
+            };
+            ui.colored_label(wt_color, format!("{}: {wt}%", loc.0.t("hud-tension")));
             ui.separator();
             let mil = sim.0.military();
             let div_cnt = mil.divisions_for_country(&ui_state.player_tag);
@@ -249,6 +272,18 @@ pub fn draw_hud_system(
         }
     }
 
+    // Stage 5 windows: Diplomacy, Tech Tree, Events Log, and interactive Event Choice Popup.
+    if ui_state.show_dip {
+        draw_diplomacy_window(ctx, &mut sim, &loc, &mut ui_state, state);
+    }
+    if ui_state.show_tech {
+        draw_tech_window(ctx, &mut sim, &loc, &mut ui_state);
+    }
+    if ui_state.show_events {
+        draw_events_window(ctx, &sim, &loc);
+    }
+    draw_pending_event_popup(ctx, &mut sim, &loc, state);
+
     // Bottom-right map mode selector (1-5).
     egui::Window::new("map_modes")
         .title_bar(false)
@@ -316,26 +351,65 @@ pub fn draw_hud_system(
                             format!("{}: {ctrl}", loc.0.t("prov-controller")),
                         );
                     }
+                    let ideo = sim.0.diplomacy().ideology(ctrl);
+                    let fac = sim
+                        .0
+                        .diplomacy()
+                        .country_faction(ctrl)
+                        .and_then(|fid| sim.0.diplomacy().factions.get(fid))
+                        .map(|f| loc.0.t(&f.name_key))
+                        .unwrap_or_else(|| loc.0.t("dip-none"));
+                    ui.label(format!(
+                        "{}: {} | {}: {}",
+                        loc.0.t("prov-ideology"),
+                        loc.0.t(ideo.loc_key()),
+                        loc.0.t("prov-faction"),
+                        fac
+                    ));
                     if *ctrl != ui_state.player_tag && prov.kind == ProvinceKind::Land {
                         let at_war = sim.0.military().are_at_war(&ui_state.player_tag, ctrl);
+                        let is_ally = sim.0.diplomacy().is_ally(&ui_state.player_tag, ctrl);
+                        let has_acc = sim
+                            .0
+                            .diplomacy()
+                            .military_access
+                            .contains(&(ui_state.player_tag.clone(), ctrl.clone()));
                         let ptag = ui_state.player_tag.clone();
-                        if at_war {
-                            if ui
-                                .button(format!("{} ({ctrl})", loc.0.t("prov-make-peace")))
-                                .clicked()
+                        ui.horizontal(|ui| {
+                            if at_war {
+                                if ui
+                                    .button(format!("{} ({ctrl})", loc.0.t("prov-make-peace")))
+                                    .clicked()
+                                {
+                                    sim.0.make_peace_treaty(&ptag, ctrl);
+                                    state.dirty_lut = true;
+                                    ui_state.last_status = Some(format!("Peace: {ptag} - {ctrl}"));
+                                }
+                            } else if !is_ally
+                                && ui
+                                    .button(format!("{} ({ctrl})", loc.0.t("prov-declare-war")))
+                                    .clicked()
                             {
-                                sim.0.military_mut().make_peace(&ptag, ctrl);
+                                sim.0.declare_war_with_allies(&ptag, ctrl);
                                 state.dirty_lut = true;
-                                ui_state.last_status = Some(format!("Peace: {ptag} - {ctrl}"));
+                                ui_state.last_status = Some(format!("War: {ptag} vs {ctrl}"));
                             }
-                        } else if ui
-                            .button(format!("{} ({ctrl})", loc.0.t("prov-declare-war")))
-                            .clicked()
-                        {
-                            sim.0.military_mut().declare_war(&ptag, ctrl);
-                            state.dirty_lut = true;
-                            ui_state.last_status = Some(format!("War: {ptag} vs {ctrl}"));
-                        }
+                            if !at_war && !is_ally {
+                                let acc_key = if has_acc {
+                                    "dip-revoke-access"
+                                } else {
+                                    "dip-grant-access"
+                                };
+                                if ui.small_button(loc.0.t(acc_key)).clicked() {
+                                    if has_acc {
+                                        sim.0.diplomacy_mut().revoke_access(&ptag, ctrl);
+                                    } else {
+                                        sim.0.diplomacy_mut().grant_access(&ptag, ctrl);
+                                    }
+                                    state.dirty_lut = true;
+                                }
+                            }
+                        });
                     }
                 }
 
@@ -940,14 +1014,19 @@ fn draw_production_window(
         .show(ctx, |ui| {
             ui.strong(loc.0.t("prod-catalog"));
             for item in &cfg.production_items {
+                let unlocked = sim.0.tech().is_item_unlocked(&tag, &item.id, &cfg);
                 ui.horizontal(|ui| {
-                    let text = format!(
-                        "{} ({} ICd, {}k MP)",
-                        loc.0.t(&item.name_key),
-                        item.cost_ic_days,
-                        item.manpower_thousands
-                    );
-                    if ui.button(text).clicked() {
+                    let text = if unlocked {
+                        format!(
+                            "{} ({} ICd, {}k MP)",
+                            loc.0.t(&item.name_key),
+                            item.cost_ic_days,
+                            item.manpower_thousands
+                        )
+                    } else {
+                        format!("[{}] {}", loc.0.t("tech-locked"), loc.0.t(&item.name_key))
+                    };
+                    if ui.add_enabled(unlocked, egui::Button::new(text)).clicked() {
                         match sim
                             .0
                             .economy_mut()
@@ -1103,4 +1182,344 @@ fn draw_trade_window(
                 }
             }
         });
+}
+
+fn draw_diplomacy_window(
+    ctx: &egui::Context,
+    sim: &mut SimResource,
+    loc: &LocResource,
+    ui_state: &mut UiState,
+    map_state: &mut MapState,
+) {
+    let ptag = ui_state.player_tag.clone();
+    let wt = sim.0.diplomacy().world_tension;
+    let p_ideo = sim.0.diplomacy().ideology(&ptag);
+    let p_fac = sim.0.diplomacy().country_faction(&ptag).map(str::to_string);
+    struct FactionRow {
+        id: String,
+        name_key: String,
+        vp: u32,
+        members: Vec<String>,
+        color: [u8; 3],
+    }
+    let faction_rows: Vec<FactionRow> = sim
+        .0
+        .diplomacy()
+        .factions
+        .values()
+        .map(|f| FactionRow {
+            id: f.id.clone(),
+            name_key: f.name_key.clone(),
+            vp: sim
+                .0
+                .diplomacy()
+                .faction_victory_points(&f.id, sim.0.military()),
+            members: f.members.iter().cloned().collect(),
+            color: f.color,
+        })
+        .collect();
+    let log_snap = sim.0.diplomacy().log.clone();
+
+    egui::Window::new(loc.0.t("dip-title"))
+        .default_pos(egui::pos2(240.0, 92.0))
+        .default_width(380.0)
+        .show(ctx, |ui| {
+            ui.add(
+                egui::ProgressBar::new(f32::from(wt) / 100.0)
+                    .text(format!("{}: {wt}%", loc.0.t("hud-tension"))),
+            );
+            ui.separator();
+            ui.strong(format!("{} — {ptag}", loc.0.t("dip-your-status")));
+            let fac_label = p_fac
+                .as_deref()
+                .and_then(|fid| sim.0.diplomacy().factions.get(fid))
+                .map(|f| loc.0.t(&f.name_key))
+                .unwrap_or_else(|| loc.0.t("dip-none"));
+            ui.label(format!(
+                "{}: {} | {}: {fac_label}",
+                loc.0.t("dip-ideology"),
+                loc.0.t(p_ideo.loc_key()),
+                loc.0.t("dip-faction"),
+            ));
+            if p_fac.is_some() && ui.small_button(loc.0.t("dip-leave")).clicked() {
+                sim.0.leave_faction(&ptag);
+                map_state.dirty_lut = true;
+            }
+
+            ui.separator();
+            ui.strong(loc.0.t("dip-factions"));
+            for row in &faction_rows {
+                ui.horizontal(|ui| {
+                    let swatch = egui::Color32::from_rgb(row.color[0], row.color[1], row.color[2]);
+                    ui.colored_label(
+                        swatch,
+                        format!("{} ({} VP)", loc.0.t(&row.name_key), row.vp),
+                    );
+                    if p_fac.as_deref() != Some(row.id.as_str())
+                        && ui.small_button(loc.0.t("dip-join")).clicked()
+                    {
+                        sim.0.join_faction(&ptag, &row.id);
+                        map_state.dirty_lut = true;
+                    }
+                });
+                if !row.members.is_empty() {
+                    ui.weak(row.members.join(", "));
+                }
+            }
+
+            ui.separator();
+            egui::ComboBox::from_label(loc.0.t("dip-target"))
+                .selected_text(&ui_state.dip_target)
+                .show_ui(ui, |ui| {
+                    for tag in PLAYABLE_TAGS {
+                        if tag != ptag {
+                            ui.selectable_value(&mut ui_state.dip_target, tag.to_string(), tag);
+                        }
+                    }
+                });
+            let target = ui_state.dip_target.clone();
+            if target != ptag {
+                let at_war = sim.0.military().are_at_war(&ptag, &target);
+                let is_ally = sim.0.diplomacy().is_ally(&ptag, &target);
+                let has_acc = sim
+                    .0
+                    .diplomacy()
+                    .military_access
+                    .contains(&(ptag.clone(), target.clone()));
+                ui.horizontal(|ui| {
+                    if at_war {
+                        if ui.button(loc.0.t("prov-make-peace")).clicked() {
+                            sim.0.make_peace_treaty(&ptag, &target);
+                            map_state.dirty_lut = true;
+                        }
+                    } else if !is_ally && ui.button(loc.0.t("prov-declare-war")).clicked() {
+                        sim.0.declare_war_with_allies(&ptag, &target);
+                        map_state.dirty_lut = true;
+                    }
+                    if !at_war && !is_ally {
+                        let acc_key = if has_acc {
+                            "dip-revoke-access"
+                        } else {
+                            "dip-grant-access"
+                        };
+                        if ui.button(loc.0.t(acc_key)).clicked() {
+                            if has_acc {
+                                sim.0.diplomacy_mut().revoke_access(&ptag, &target);
+                            } else {
+                                sim.0.diplomacy_mut().grant_access(&ptag, &target);
+                            }
+                            map_state.dirty_lut = true;
+                        }
+                    }
+                });
+            }
+
+            ui.separator();
+            ui.strong(loc.0.t("dip-log"));
+            egui::ScrollArea::vertical()
+                .max_height(130.0)
+                .show(ui, |ui| {
+                    for entry in log_snap.iter().rev() {
+                        ui.small(entry);
+                    }
+                });
+        });
+}
+
+fn draw_tech_window(
+    ctx: &egui::Context,
+    sim: &mut SimResource,
+    loc: &LocResource,
+    ui_state: &mut UiState,
+) {
+    let tag = ui_state.player_tag.clone();
+    let Some(cfg) = sim.0.tech().config.clone() else {
+        return;
+    };
+    let ct_snap = sim
+        .0
+        .tech()
+        .countries
+        .get(&tag)
+        .cloned()
+        .unwrap_or_default();
+    let mods = sim.0.tech().modifiers_for(&tag);
+
+    egui::Window::new(loc.0.t("tech-title"))
+        .default_pos(egui::pos2(460.0, 92.0))
+        .default_width(430.0)
+        .show(ctx, |ui| {
+            ui.strong(format!(
+                "{}: {}/{}",
+                loc.0.t("tech-slots"),
+                ct_snap.slots.len(),
+                cfg.max_slots
+            ));
+            let mut cancel_tid = None;
+            for slot in &ct_snap.slots {
+                let frac = (slot.progress_days.to_num::<f32>()
+                    / slot.cost_days.to_num::<f32>().max(1.0))
+                .clamp(0.0, 1.0);
+                let name = cfg
+                    .tech(&slot.tech_id)
+                    .map(|n| loc.0.t(&n.name_key))
+                    .unwrap_or_else(|| slot.tech_id.clone());
+                ui.horizontal(|ui| {
+                    ui.label(name);
+                    if ui.small_button(loc.0.t("tech-cancel")).clicked() {
+                        cancel_tid = Some(slot.tech_id.clone());
+                    }
+                });
+                ui.add(egui::ProgressBar::new(frac).text(format!(
+                    "{}/{}d",
+                    slot.progress_days.to_num::<i64>(),
+                    slot.cost_days.to_num::<i64>()
+                )));
+            }
+            if let Some(tid) = cancel_tid {
+                sim.0.tech_mut().cancel_research(&tag, &tid);
+            }
+
+            ui.separator();
+            ui.label(format!(
+                "{}: ATK +{}% | DEF +{}% | SPD +{}% | ORG +{} | IC +{}% | SUP +{}% | MP +{}%",
+                loc.0.t("tech-bonuses"),
+                mods.attack_bonus_pct,
+                mods.defense_bonus_pct,
+                mods.speed_bonus_pct,
+                mods.org_bonus_flat,
+                mods.ic_efficiency_pct,
+                mods.supply_output_pct,
+                mods.manpower_growth_pct,
+            ));
+
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .max_height(280.0)
+                .show(ui, |ui| {
+                    for branch in TechBranch::ALL {
+                        ui.strong(loc.0.t(branch.loc_key()));
+                        for node in cfg.technologies.iter().filter(|t| t.branch == branch) {
+                            let done = ct_snap.completed.contains(&node.id);
+                            let active = ct_snap.slots.iter().any(|s| s.tech_id == node.id);
+                            let can_start = sim.0.tech().can_research(&tag, &node.id).is_ok();
+                            let eff_text: Vec<String> = node
+                                .effects
+                                .iter()
+                                .map(|e| match e {
+                                    TechEffect::AttackBonusPct(v) => format!("ATK +{v}%"),
+                                    TechEffect::DefenseBonusPct(v) => format!("DEF +{v}%"),
+                                    TechEffect::SpeedBonusPct(v) => format!("SPD +{v}%"),
+                                    TechEffect::OrgBonusFlat(v) => format!("ORG +{v}"),
+                                    TechEffect::IcEfficiencyPct(v) => format!("IC +{v}%"),
+                                    TechEffect::SupplyOutputPct(v) => format!("SUP +{v}%"),
+                                    TechEffect::ManpowerGrowthPct(v) => format!("MP +{v}%"),
+                                    TechEffect::UnlockUnit(u) => format!("+{u}"),
+                                })
+                                .collect();
+                            ui.horizontal(|ui| {
+                                ui.label(format!(
+                                    "{} [{}d] ({})",
+                                    loc.0.t(&node.name_key),
+                                    node.cost_days,
+                                    eff_text.join(", ")
+                                ));
+                                if done {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(96, 214, 118),
+                                        loc.0.t("tech-done"),
+                                    );
+                                } else if active {
+                                    ui.weak("...");
+                                } else if ui
+                                    .add_enabled(
+                                        can_start,
+                                        egui::Button::new(loc.0.t("tech-start")),
+                                    )
+                                    .clicked()
+                                    && let Err(e) = sim.0.tech_mut().start_research(&tag, &node.id)
+                                {
+                                    ui_state.last_status = Some(e.to_string());
+                                }
+                            });
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+        });
+}
+
+fn draw_events_window(ctx: &egui::Context, sim: &SimResource, loc: &LocResource) {
+    let ev_cfg = sim.0.events().config.clone();
+    let history = sim.0.events().history.clone();
+    let flags: Vec<String> = sim.0.events().flags.iter().cloned().collect();
+
+    egui::Window::new(loc.0.t("events-title"))
+        .default_pos(egui::pos2(660.0, 260.0))
+        .default_width(340.0)
+        .show(ctx, |ui| {
+            if history.is_empty() {
+                ui.weak(loc.0.t("events-empty"));
+            } else {
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        for (date_str, eid, opt) in history.iter().rev() {
+                            let title = ev_cfg
+                                .as_ref()
+                                .and_then(|c| c.event(eid))
+                                .map(|e| loc.0.t(&e.title_key))
+                                .unwrap_or_else(|| eid.clone());
+                            ui.label(format!("{date_str}: {title} (#{})", opt + 1));
+                        }
+                    });
+            }
+            if !flags.is_empty() {
+                ui.separator();
+                ui.strong(loc.0.t("events-flags"));
+                ui.weak(flags.join(", "));
+            }
+        });
+}
+
+fn draw_pending_event_popup(
+    ctx: &egui::Context,
+    sim: &mut SimResource,
+    loc: &LocResource,
+    map_state: &mut MapState,
+) {
+    let Some(ev_id) = sim.0.events().pending_player_events.first().cloned() else {
+        return;
+    };
+    let Some(ev_def) = sim
+        .0
+        .events()
+        .config
+        .as_ref()
+        .and_then(|c| c.event(&ev_id))
+        .cloned()
+    else {
+        return;
+    };
+
+    let mut chosen = None;
+    egui::Window::new(loc.0.t(&ev_def.title_key))
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(380.0)
+        .show(ctx, |ui| {
+            ui.label(loc.0.t(&ev_def.desc_key));
+            ui.add_space(8.0);
+            for (idx, opt) in ev_def.options.iter().enumerate() {
+                if ui.button(loc.0.t(&opt.label_key)).clicked() {
+                    chosen = Some(idx);
+                }
+            }
+        });
+
+    if let Some(idx) = chosen {
+        sim.0.choose_event_option(&ev_id, idx);
+        map_state.dirty_lut = true;
+    }
 }

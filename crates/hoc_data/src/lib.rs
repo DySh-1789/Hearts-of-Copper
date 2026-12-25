@@ -1,8 +1,11 @@
 pub mod config;
+pub mod diplomacy;
 pub mod economy;
+pub mod events;
 pub mod loc;
 pub mod map;
 pub mod military;
+pub mod tech;
 
 use thiserror::Error;
 

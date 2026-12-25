@@ -1,28 +1,48 @@
 #![deny(clippy::float_arithmetic)]
 
 pub mod clock;
+pub mod diplomacy;
 pub mod economy;
+pub mod events;
 pub mod graph;
 pub mod math;
 pub mod military;
 pub mod save;
+pub mod tech;
 
 use bevy_ecs::prelude::*;
 use hoc_data::config::GameConfig;
+use hoc_data::diplomacy::DiplomacyConfig;
 use hoc_data::economy::EconomyConfig;
+use hoc_data::events::EventsConfig;
 use hoc_data::map::WorldMapData;
 use hoc_data::military::MilitaryConfig;
+use hoc_data::tech::TechConfig;
 use serde::{Deserialize, Serialize};
 
 pub use clock::{GameDate, GameSpeed, SimClock};
+pub use diplomacy::{DiplomacyState, FactionState};
 pub use economy::{
     CountryEcon, EconError, EconomyState, PopState, PopStratum, ProductionOrder, ProvinceEcon,
     ResourceKind, Stockpile, TradeDeal,
 };
+pub use events::EventsState;
 pub use graph::{ProvinceGraph, ProvinceId};
 pub use math::{SimFixed, SimRng};
 pub use military::{Battle, Division, MilitaryState, ProvinceNavInfo};
 pub use save::{SAVE_FORMAT_VERSION, SaveError, SaveGame, decode_save, encode_save};
+pub use tech::{ActiveResearch, CountryTech, TechModifiers, TechState};
+
+/// Active player tag used so historical events pop up interactively for the human player
+/// while auto-resolving option 0 for other countries before AI takes over.
+#[derive(Debug, Clone, PartialEq, Eq, Resource)]
+pub struct SimPlayerTag(pub String);
+
+impl Default for SimPlayerTag {
+    fn default() -> Self {
+        Self("GER".to_string())
+    }
+}
 
 /// Deterministic simulation summary used for tests and lockstep checksums.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +67,10 @@ impl SimWorld {
         world.insert_resource(ProvinceGraph::default());
         world.insert_resource(EconomyState::default());
         world.insert_resource(MilitaryState::default());
+        world.insert_resource(DiplomacyState::default());
+        world.insert_resource(EventsState::default());
+        world.insert_resource(TechState::default());
+        world.insert_resource(SimPlayerTag::default());
 
         let mut schedule = Schedule::default();
         // Explicit chained ordering guarantees deterministic execution across platforms.
@@ -55,6 +79,7 @@ impl SimWorld {
                 clock::advance_hour_system,
                 economy::daily_economy_system,
                 military::hourly_military_system,
+                stage5_daily_system,
             )
                 .chain(),
         );
@@ -77,6 +102,22 @@ impl SimWorld {
         self.world.insert_resource(military);
     }
 
+    /// Initializes Stage 5 diplomacy, events, and technology tree states.
+    pub fn initialize_stage5(
+        &mut self,
+        map: &WorldMapData,
+        dip_cfg: &DiplomacyConfig,
+        ev_cfg: &EventsConfig,
+        tech_cfg: &TechConfig,
+    ) {
+        let diplomacy = DiplomacyState::initialize_from_map(map, dip_cfg);
+        let events = EventsState::initialize(ev_cfg);
+        let tech = TechState::initialize_from_map(map, tech_cfg);
+        self.world.insert_resource(diplomacy);
+        self.world.insert_resource(events);
+        self.world.insert_resource(tech);
+    }
+
     /// Advances the simulation by exactly one hour tick.
     pub fn step_hour(&mut self) {
         self.schedule.run(&mut self.world);
@@ -87,6 +128,10 @@ impl SimWorld {
         for _ in 0..hours {
             self.step_hour();
         }
+    }
+
+    pub fn set_player_tag(&mut self, tag: &str) {
+        self.world.resource_mut::<SimPlayerTag>().0 = tag.to_string();
     }
 
     pub fn clock(&self) -> &SimClock {
@@ -121,6 +166,126 @@ impl SimWorld {
         self.world.resource_mut::<MilitaryState>()
     }
 
+    pub fn diplomacy(&self) -> &DiplomacyState {
+        self.world.resource::<DiplomacyState>()
+    }
+
+    pub fn diplomacy_mut(&mut self) -> Mut<'_, DiplomacyState> {
+        self.world.resource_mut::<DiplomacyState>()
+    }
+
+    pub fn events(&self) -> &EventsState {
+        self.world.resource::<EventsState>()
+    }
+
+    pub fn events_mut(&mut self) -> Mut<'_, EventsState> {
+        self.world.resource_mut::<EventsState>()
+    }
+
+    pub fn tech(&self) -> &TechState {
+        self.world.resource::<TechState>()
+    }
+
+    pub fn tech_mut(&mut self) -> Mut<'_, TechState> {
+        self.world.resource_mut::<TechState>()
+    }
+
+    /// Executes an event option for `event_id` with full mutable access to world resources.
+    pub fn choose_event_option(&mut self, event_id: &str, option_idx: usize) -> bool {
+        let date = self.clock().date;
+        let graph = self.province_graph().clone();
+        let mut events = self.world.remove_resource::<EventsState>().unwrap();
+        let mut diplomacy = self.world.remove_resource::<DiplomacyState>().unwrap();
+        let mut military = self.world.remove_resource::<MilitaryState>().unwrap();
+        let mut economy = self.world.remove_resource::<EconomyState>().unwrap();
+        let mut tech = self.world.remove_resource::<TechState>().unwrap();
+
+        let ok = events.choose_option(
+            event_id,
+            option_idx,
+            date,
+            &mut diplomacy,
+            &mut military,
+            &mut economy,
+            &mut tech,
+            &graph,
+        );
+
+        self.world.insert_resource(events);
+        self.world.insert_resource(diplomacy);
+        self.world.insert_resource(military);
+        self.world.insert_resource(economy);
+        self.world.insert_resource(tech);
+        ok
+    }
+
+    /// Convenience helper calling `DiplomacyState::annex_country` across world resources.
+    pub fn annex_country(&mut self, winner: &str, loser: &str) -> usize {
+        let graph = self.province_graph().clone();
+        let mut diplomacy = self.world.remove_resource::<DiplomacyState>().unwrap();
+        let mut military = self.world.remove_resource::<MilitaryState>().unwrap();
+        let mut economy = self.world.remove_resource::<EconomyState>().unwrap();
+        let count = diplomacy.annex_country(winner, loser, &mut military, &mut economy, &graph);
+        self.world.insert_resource(diplomacy);
+        self.world.insert_resource(military);
+        self.world.insert_resource(economy);
+        count
+    }
+
+    /// Convenience helper calling `DiplomacyState::declare_war_with_allies`.
+    pub fn declare_war_with_allies(&mut self, attacker: &str, defender: &str) -> bool {
+        let mut diplomacy = self.world.remove_resource::<DiplomacyState>().unwrap();
+        let mut military = self.world.remove_resource::<MilitaryState>().unwrap();
+        let ok = diplomacy.declare_war_with_allies(attacker, defender, &mut military);
+        self.world.insert_resource(diplomacy);
+        self.world.insert_resource(military);
+        ok
+    }
+
+    /// Convenience helper calling `DiplomacyState::make_peace`.
+    pub fn make_peace_treaty(&mut self, a: &str, b: &str) -> bool {
+        let mut diplomacy = self.world.remove_resource::<DiplomacyState>().unwrap();
+        let mut military = self.world.remove_resource::<MilitaryState>().unwrap();
+        let ok = diplomacy.make_peace(a, b, &mut military);
+        self.world.insert_resource(diplomacy);
+        self.world.insert_resource(military);
+        ok
+    }
+
+    /// Convenience helper calling `DiplomacyState::join_faction`.
+    pub fn join_faction(&mut self, tag: &str, faction_id: &str) -> bool {
+        let mut diplomacy = self.world.remove_resource::<DiplomacyState>().unwrap();
+        let mut military = self.world.remove_resource::<MilitaryState>().unwrap();
+        let ok = diplomacy.join_faction(tag, faction_id, &mut military);
+        self.world.insert_resource(diplomacy);
+        self.world.insert_resource(military);
+        ok
+    }
+
+    /// Convenience helper calling `DiplomacyState::leave_faction`.
+    pub fn leave_faction(&mut self, tag: &str) -> bool {
+        let mut diplomacy = self.world.remove_resource::<DiplomacyState>().unwrap();
+        let mut military = self.world.remove_resource::<MilitaryState>().unwrap();
+        let ok = diplomacy.leave_faction(tag, &mut military);
+        self.world.insert_resource(diplomacy);
+        self.world.insert_resource(military);
+        ok
+    }
+
+    /// Issues an A* move order respecting military access and faction alliances.
+    pub fn order_move(&mut self, div_ids: &[u64], goal_province: u32) -> usize {
+        let graph = self.province_graph().clone();
+        let diplomacy = self.diplomacy().clone();
+        let tech_mods = self.tech().all_modifiers();
+        self.military_mut().order_move_with_context(
+            div_ids,
+            goal_province,
+            &graph,
+            Some(&diplomacy),
+            &tech_mods,
+        )
+    }
+
     pub fn snapshot(&self) -> SimSnapshot {
         let clock = self.clock();
         SimSnapshot {
@@ -137,6 +302,9 @@ impl SimWorld {
             rng: self.world.resource::<SimRng>().clone(),
             economy: self.world.resource::<EconomyState>().clone(),
             military: self.world.resource::<MilitaryState>().clone(),
+            diplomacy: self.world.resource::<DiplomacyState>().clone(),
+            events: self.world.resource::<EventsState>().clone(),
+            tech: self.world.resource::<TechState>().clone(),
         }
     }
 
@@ -145,12 +313,72 @@ impl SimWorld {
         self.world.insert_resource(save.rng);
         self.world.insert_resource(save.economy);
         self.world.insert_resource(save.military);
+        self.world.insert_resource(save.diplomacy);
+        self.world.insert_resource(save.events);
+        self.world.insert_resource(save.tech);
     }
+}
+
+/// Fixed-order daily ECS system advancing tech research, checking capitulations, and firing events.
+#[allow(clippy::too_many_arguments)]
+fn stage5_daily_system(
+    clock: Res<SimClock>,
+    player_tag: Res<SimPlayerTag>,
+    graph: Res<ProvinceGraph>,
+    mut economy: ResMut<EconomyState>,
+    mut military: ResMut<MilitaryState>,
+    mut diplomacy: ResMut<DiplomacyState>,
+    mut events: ResMut<EventsState>,
+    mut tech: ResMut<TechState>,
+) {
+    if clock.date.hour != 0 {
+        return;
+    }
+    tech.step_day(&economy);
+    diplomacy.check_capitulations(&mut military, &mut economy, &graph);
+    events.evaluate_daily(
+        clock.date,
+        &player_tag.0,
+        &mut diplomacy,
+        &mut military,
+        &mut economy,
+        &mut tech,
+        &graph,
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load_all_configs() -> (
+        GameConfig,
+        WorldMapData,
+        EconomyConfig,
+        MilitaryConfig,
+        DiplomacyConfig,
+        EventsConfig,
+        TechConfig,
+    ) {
+        (
+            GameConfig::from_ron_str(include_str!("../../../assets/data/game_config.ron"))
+                .expect("valid game_config.ron"),
+            WorldMapData::from_ron_str(include_str!("../../../assets/map/world_map.ron"))
+                .expect("valid world_map.ron"),
+            EconomyConfig::from_ron_str(include_str!("../../../assets/data/economy_config.ron"))
+                .expect("valid economy_config.ron"),
+            MilitaryConfig::from_ron_str(include_str!("../../../assets/data/military_config.ron"))
+                .expect("valid military_config.ron"),
+            DiplomacyConfig::from_ron_str(include_str!(
+                "../../../assets/data/diplomacy_config.ron"
+            ))
+            .expect("valid diplomacy_config.ron"),
+            EventsConfig::from_ron_str(include_str!("../../../assets/data/events_config.ron"))
+                .expect("valid events_config.ron"),
+            TechConfig::from_ron_str(include_str!("../../../assets/data/tech_config.ron"))
+                .expect("valid tech_config.ron"),
+        )
+    }
 
     #[test]
     fn deterministic_year_advance_snapshot() {
@@ -171,5 +399,119 @@ mod tests {
           paused: true,
         )
         "#);
+    }
+
+    #[test]
+    fn initializes_cliques_and_stage5_events_and_factions() {
+        let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
+        let mut sim = SimWorld::new(&gcfg, 1936);
+        sim.initialize_world(&map, &ecfg, &mcfg);
+        sim.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+
+        for tag in [
+            "CHI", "MAN", "MEN", "SIK", "XSM", "SHX", "PRC", "YUN", "GXC",
+        ] {
+            assert!(
+                sim.diplomacy().country_exists(tag, sim.military()),
+                "clique/state {tag} must exist on the 1936 map"
+            );
+            assert!(
+                sim.military().divisions_for_country(tag) >= 1,
+                "{tag} must have starting divisions"
+            );
+        }
+
+        // Advance past 1936-03-07 to verify Rhineland pops up for GER.
+        sim.step_hours(24 * 68);
+        assert!(
+            sim.events()
+                .pending_player_events
+                .contains(&"remilitarize_rhineland".to_string())
+        );
+        let tension_before = sim.diplomacy().world_tension;
+        assert!(sim.choose_event_option("remilitarize_rhineland", 0));
+        assert!(sim.diplomacy().world_tension > tension_before);
+        assert!(sim.events().flags.contains("rhineland_remilitarized"));
+    }
+
+    #[test]
+    fn marco_polo_forms_united_front_with_cliques() {
+        let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
+        let mut sim = SimWorld::new(&gcfg, 1937);
+        sim.initialize_world(&map, &ecfg, &mcfg);
+        sim.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+        sim.set_player_tag("USA"); // Auto-resolve JAP event historically.
+
+        sim.step_hours(24 * 560);
+        assert!(sim.military().are_at_war("JAP", "CHI"));
+        assert_eq!(sim.diplomacy().country_faction("PRC"), Some("united_front"));
+        assert_eq!(sim.diplomacy().country_faction("SHX"), Some("united_front"));
+        assert_eq!(sim.diplomacy().country_faction("GXC"), Some("united_front"));
+        assert!(sim.military().are_at_war("JAP", "PRC"));
+    }
+
+    #[test]
+    fn research_completes_and_unlocks_heavy_armor() {
+        let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
+        let mut sim = SimWorld::new(&gcfg, 42);
+        sim.initialize_world(&map, &ecfg, &mcfg);
+        sim.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+
+        assert!(!sim.tech().is_item_unlocked("GER", "heavy_armor_div", &ecfg));
+        assert!(
+            sim.tech_mut()
+                .start_research("GER", "light_tanks_36")
+                .is_ok()
+        );
+        // Germany has plenty of IC so research runs at 1.25x -> 100 days completes in ~80 days.
+        sim.step_hours(24 * 90);
+        assert!(sim.tech().has_tech("GER", "light_tanks_36"));
+        assert!(sim.tech().modifiers_for("GER").attack_bonus_pct >= 6);
+
+        assert!(
+            sim.tech_mut()
+                .start_research("GER", "medium_tanks_39")
+                .is_ok()
+        );
+        sim.step_hours(24 * 125);
+        assert!(sim.tech().has_tech("GER", "medium_tanks_39"));
+
+        assert!(
+            sim.tech_mut()
+                .start_research("GER", "heavy_armor_40")
+                .is_ok()
+        );
+        sim.step_hours(24 * 150);
+        assert!(sim.tech().is_item_unlocked("GER", "heavy_armor_div", &ecfg));
+    }
+
+    #[test]
+    fn faction_war_and_capitulation_transfer_territory() {
+        let (gcfg, map, ecfg, mcfg, dcfg, evcfg, tcfg) = load_all_configs();
+        let mut sim = SimWorld::new(&gcfg, 555);
+        sim.initialize_world(&map, &ecfg, &mcfg);
+        sim.initialize_stage5(&map, &dcfg, &evcfg, &tcfg);
+
+        // Declaring war on FRA must automatically drag ENG (Allies leader) in.
+        assert!(sim.declare_war_with_allies("GER", "FRA"));
+        assert!(sim.military().are_at_war("GER", "ENG"));
+
+        // Occupy all of AUS while at war with GER -> triggers capitulation at 00:00.
+        assert!(sim.declare_war_with_allies("GER", "AUS"));
+        let aus_provs: Vec<u32> = sim
+            .military()
+            .controllers
+            .iter()
+            .filter(|(_, c)| c.as_str() == "AUS")
+            .map(|(&pid, _)| pid)
+            .collect();
+        assert!(!aus_provs.is_empty());
+        for pid in aus_provs {
+            sim.military_mut()
+                .controllers
+                .insert(pid, "GER".to_string());
+        }
+        sim.step_hours(24);
+        assert!(sim.diplomacy().capitulated.contains("AUS"));
     }
 }

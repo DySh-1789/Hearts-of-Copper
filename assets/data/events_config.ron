@@ -1,0 +1,301 @@
+(
+    events: [
+        (
+            id: "remilitarize_rhineland",
+            target_tag: "GER",
+            title_key: "ev-rhineland-title",
+            desc_key: "ev-rhineland-desc",
+            fire_once: true,
+            trigger: All([
+                DateAtLeast(year: 1936, month: 3, day: 7),
+                CountryExists("GER"),
+            ]),
+            options: [
+                (
+                    label_key: "ev-rhineland-opt-a",
+                    effects: [
+                        AddWorldTension(6),
+                        AddManpower(tag: "GER", amount_k: 80),
+                        AddSatisfaction(tag: "GER", delta_pct: 3),
+                        SetFlag("rhineland_remilitarized"),
+                    ],
+                ),
+                (
+                    label_key: "ev-rhineland-opt-b",
+                    effects: [
+                        AddSatisfaction(tag: "GER", delta_pct: -3),
+                        SetFlag("rhineland_declined"),
+                    ],
+                ),
+            ],
+        ),
+        (
+            id: "spanish_civil_war",
+            target_tag: "GER",
+            title_key: "ev-scw-title",
+            desc_key: "ev-scw-desc",
+            fire_once: true,
+            trigger: All([
+                DateAtLeast(year: 1936, month: 7, day: 18),
+                CountryExists("SPR"),
+            ]),
+            options: [
+                (
+                    label_key: "ev-scw-opt-a",
+                    effects: [
+                        AddWorldTension(7),
+                        AddSupplies(tag: "GER", amount: -150),
+                        SetFlag("scw_condor_legion"),
+                    ],
+                ),
+                (
+                    label_key: "ev-scw-opt-b",
+                    effects: [
+                        SetFlag("scw_non_intervention"),
+                    ],
+                ),
+            ],
+        ),
+        (
+            id: "marco_polo_bridge",
+            target_tag: "JAP",
+            title_key: "ev-marco-polo-title",
+            desc_key: "ev-marco-polo-desc",
+            fire_once: true,
+            trigger: All([
+                DateAtLeast(year: 1937, month: 7, day: 7),
+                CountryExists("JAP"),
+                CountryExists("CHI"),
+                Not(AtWar("JAP", "CHI")),
+            ]),
+            options: [
+                (
+                    label_key: "ev-marco-polo-opt-a",
+                    effects: [
+                        AddWorldTension(14),
+                        DeclareWar(attacker: "JAP", defender: "CHI"),
+                        JoinFaction(tag: "CHI", faction_id: "united_front"),
+                        JoinFaction(tag: "PRC", faction_id: "united_front"),
+                        JoinFaction(tag: "SHX", faction_id: "united_front"),
+                        JoinFaction(tag: "GXC", faction_id: "united_front"),
+                        JoinFaction(tag: "XSM", faction_id: "united_front"),
+                        JoinFaction(tag: "YUN", faction_id: "united_front"),
+                        AddManpower(tag: "CHI", amount_k: 120),
+                        SetFlag("second_sino_japanese_war"),
+                    ],
+                ),
+                (
+                    label_key: "ev-marco-polo-opt-b",
+                    effects: [
+                        AddWorldTension(2),
+                        SetFlag("marco_polo_settled"),
+                    ],
+                ),
+            ],
+        ),
+        (
+            id: "anschluss",
+            target_tag: "GER",
+            title_key: "ev-anschluss-title",
+            desc_key: "ev-anschluss-desc",
+            fire_once: true,
+            trigger: All([
+                DateAtLeast(year: 1938, month: 3, day: 12),
+                CountryExists("GER"),
+                CountryExists("AUS"),
+            ]),
+            options: [
+                (
+                    label_key: "ev-anschluss-opt-a",
+                    effects: [
+                        Annex(winner: "GER", loser: "AUS"),
+                        AddWorldTension(12),
+                        AddManpower(tag: "GER", amount_k: 120),
+                        AddSatisfaction(tag: "GER", delta_pct: 4),
+                        SetFlag("anschluss_done"),
+                    ],
+                ),
+                (
+                    label_key: "ev-anschluss-opt-b",
+                    effects: [
+                        AddSatisfaction(tag: "GER", delta_pct: -2),
+                    ],
+                ),
+            ],
+        ),
+        (
+            id: "munich_agreement",
+            target_tag: "GER",
+            title_key: "ev-munich-title",
+            desc_key: "ev-munich-desc",
+            fire_once: true,
+            trigger: All([
+                DateAtLeast(year: 1938, month: 9, day: 30),
+                CountryExists("GER"),
+                CountryExists("CZE"),
+            ]),
+            options: [
+                (
+                    label_key: "ev-munich-opt-a",
+                    effects: [
+                        Annex(winner: "GER", loser: "CZE"),
+                        AddWorldTension(14),
+                        AddSatisfaction(tag: "GER", delta_pct: 3),
+                        SetFlag("munich_done"),
+                    ],
+                ),
+                (
+                    label_key: "ev-munich-opt-b",
+                    effects: [
+                        AddWorldTension(-3),
+                    ],
+                ),
+            ],
+        ),
+        (
+            id: "molotov_ribbentrop",
+            target_tag: "SOV",
+            title_key: "ev-mr-title",
+            desc_key: "ev-mr-desc",
+            fire_once: true,
+            trigger: All([
+                DateAtLeast(year: 1939, month: 8, day: 23),
+                CountryExists("SOV"),
+                CountryExists("GER"),
+                Not(AtWar("SOV", "GER")),
+            ]),
+            options: [
+                (
+                    label_key: "ev-mr-opt-a",
+                    effects: [
+                        SetFlag("mr_pact_signed"),
+                        AddWorldTension(8),
+                        AddSupplies(tag: "GER", amount: 250),
+                        AddManpower(tag: "SOV", amount_k: 150),
+                    ],
+                ),
+                (
+                    label_key: "ev-mr-opt-b",
+                    effects: [
+                        AddWorldTension(3),
+                    ],
+                ),
+            ],
+        ),
+        (
+            id: "danzig_or_war",
+            target_tag: "GER",
+            title_key: "ev-danzig-title",
+            desc_key: "ev-danzig-desc",
+            fire_once: true,
+            trigger: All([
+                DateAtLeast(year: 1939, month: 9, day: 1),
+                CountryExists("GER"),
+                CountryExists("POL"),
+                Not(AtWar("GER", "POL")),
+            ]),
+            options: [
+                (
+                    label_key: "ev-danzig-opt-a",
+                    effects: [
+                        AddWorldTension(22),
+                        JoinFaction(tag: "POL", faction_id: "allies"),
+                        DeclareWar(attacker: "GER", defender: "POL"),
+                        SetFlag("ww2_started"),
+                    ],
+                ),
+                (
+                    label_key: "ev-danzig-opt-b",
+                    effects: [
+                        AddSatisfaction(tag: "GER", delta_pct: -4),
+                    ],
+                ),
+            ],
+        ),
+        (
+            id: "italy_joins_axis",
+            target_tag: "ITA",
+            title_key: "ev-ita-axis-title",
+            desc_key: "ev-ita-axis-desc",
+            fire_once: true,
+            trigger: All([
+                DateAtLeast(year: 1940, month: 6, day: 10),
+                CountryExists("ITA"),
+                CountryExists("GER"),
+                AtWar("GER", "FRA"),
+            ]),
+            options: [
+                (
+                    label_key: "ev-ita-axis-opt-a",
+                    effects: [
+                        JoinFaction(tag: "ITA", faction_id: "axis"),
+                        AddWorldTension(10),
+                        DeclareWar(attacker: "ITA", defender: "FRA"),
+                    ],
+                ),
+                (
+                    label_key: "ev-ita-axis-opt-b",
+                    effects: [],
+                ),
+            ],
+        ),
+        (
+            id: "barbarossa",
+            target_tag: "GER",
+            title_key: "ev-barbarossa-title",
+            desc_key: "ev-barbarossa-desc",
+            fire_once: true,
+            trigger: All([
+                DateAtLeast(year: 1941, month: 6, day: 22),
+                CountryExists("GER"),
+                CountryExists("SOV"),
+                Not(AtWar("GER", "SOV")),
+            ]),
+            options: [
+                (
+                    label_key: "ev-barbarossa-opt-a",
+                    effects: [
+                        AddWorldTension(18),
+                        DeclareWar(attacker: "GER", defender: "SOV"),
+                        AddManpower(tag: "SOV", amount_k: 250),
+                        SetFlag("barbarossa_launched"),
+                    ],
+                ),
+                (
+                    label_key: "ev-barbarossa-opt-b",
+                    effects: [],
+                ),
+            ],
+        ),
+        (
+            id: "pearl_harbor",
+            target_tag: "JAP",
+            title_key: "ev-pearl-title",
+            desc_key: "ev-pearl-desc",
+            fire_once: true,
+            trigger: All([
+                DateAtLeast(year: 1941, month: 12, day: 7),
+                CountryExists("JAP"),
+                CountryExists("USA"),
+                Not(AtWar("JAP", "USA")),
+            ]),
+            options: [
+                (
+                    label_key: "ev-pearl-opt-a",
+                    effects: [
+                        AddWorldTension(25),
+                        JoinFaction(tag: "JAP", faction_id: "axis"),
+                        JoinFaction(tag: "USA", faction_id: "allies"),
+                        DeclareWar(attacker: "JAP", defender: "USA"),
+                        AddManpower(tag: "USA", amount_k: 300),
+                        SetFlag("pacific_war_started"),
+                    ],
+                ),
+                (
+                    label_key: "ev-pearl-opt-b",
+                    effects: [],
+                ),
+            ],
+        ),
+    ],
+)

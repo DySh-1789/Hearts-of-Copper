@@ -340,7 +340,12 @@ impl MilitaryState {
             .count()
     }
 
-    fn is_passable_for(&self, owner_tag: &str, province_id: u32) -> bool {
+    fn is_passable_for_with_dip(
+        &self,
+        owner_tag: &str,
+        province_id: u32,
+        diplomacy: Option<&crate::diplomacy::DiplomacyState>,
+    ) -> bool {
         let Some(nav) = self.province_nav.get(&province_id) else {
             return false;
         };
@@ -348,13 +353,21 @@ impl MilitaryState {
             ProvinceKind::Sea => true,
             ProvinceKind::Land => match self.controllers.get(&province_id) {
                 Some(ctrl) if ctrl == owner_tag => true,
-                Some(ctrl) => self.are_at_war(owner_tag, ctrl),
+                Some(ctrl) => {
+                    self.are_at_war(owner_tag, ctrl)
+                        || diplomacy.is_some_and(|d| d.has_access(ctrl, owner_tag))
+                }
                 None => false,
             },
         }
     }
 
-    fn move_hours_for_step(&self, next_pid: u32, unit_type: &str) -> SimFixed {
+    fn move_hours_for_step_with_tech(
+        &self,
+        next_pid: u32,
+        unit_type: &str,
+        speed_bonus_pct: u16,
+    ) -> SimFixed {
         let Some(cfg) = &self.config else {
             return SimFixed::from_num(24);
         };
@@ -372,8 +385,11 @@ impl MilitaryState {
             .unit_type(unit_type)
             .map(|u| u64::from(u.speed_kph.max(1)))
             .unwrap_or(4);
-        // Scale against infantry speed (4 kph) so faster motorized/armored units traverse land quicker.
-        let hours = (base * tpct * 4).div_ceil(100 * speed).max(1);
+        let tech_speed_mult = u64::from(100u16.saturating_add(speed_bonus_pct));
+        // Scale against infantry speed (4 kph) and doctrine/armor speed bonuses.
+        let hours = (base * tpct * 4 * 100)
+            .div_ceil(speed * tech_speed_mult * 100)
+            .max(1);
         SimFixed::from_num(hours)
     }
 
@@ -384,6 +400,18 @@ impl MilitaryState {
         div_ids: &[u64],
         goal_province: u32,
         graph: &ProvinceGraph,
+    ) -> usize {
+        self.order_move_with_context(div_ids, goal_province, graph, None, &BTreeMap::new())
+    }
+
+    /// Weighted A* pathfinding respecting diplomatic military access, faction alliances, and tech speed.
+    pub fn order_move_with_context(
+        &mut self,
+        div_ids: &[u64],
+        goal_province: u32,
+        graph: &ProvinceGraph,
+        diplomacy: Option<&crate::diplomacy::DiplomacyState>,
+        tech_mods: &BTreeMap<String, crate::tech::TechModifiers>,
     ) -> usize {
         if !self.province_nav.contains_key(&goal_province) {
             return 0;
@@ -406,13 +434,17 @@ impl MilitaryState {
                 self.cancel_move(&[div_id]);
                 continue;
             }
-            if !self.is_passable_for(&owner_tag, goal_province) {
+            if !self.is_passable_for_with_dip(&owner_tag, goal_province, diplomacy) {
                 continue;
             }
             // Defenders pinned in combat cannot simply march out via normal move order.
             if in_combat && self.is_defender_in_battle(div_id) {
                 continue;
             }
+            let speed_bonus = tech_mods
+                .get(&owner_tag)
+                .map(|m| m.speed_bonus_pct)
+                .unwrap_or(0);
 
             let start = ProvinceId(start_pid);
             let goal = ProvinceId(goal_province);
@@ -421,11 +453,11 @@ impl MilitaryState {
                 |&node| {
                     let mut edges = Vec::new();
                     for &nb in graph.neighbors(node) {
-                        if self.is_passable_for(&owner_tag, nb.0) {
+                        if self.is_passable_for_with_dip(&owner_tag, nb.0, diplomacy) {
                             let cost = match self.province_nav.get(&nb.0).map(|n| n.kind) {
                                 Some(ProvinceKind::Sea) => 140u32,
                                 _ => self
-                                    .move_hours_for_step(nb.0, &unit_type)
+                                    .move_hours_for_step_with_tech(nb.0, &unit_type, speed_bonus)
                                     .to_num::<u32>()
                                     .max(1),
                             };
@@ -445,7 +477,8 @@ impl MilitaryState {
                     self.detach_from_battle(div_id);
                 }
                 let next_steps: Vec<u32> = full_path[1..].iter().map(|p| p.0).collect();
-                let req = self.move_hours_for_step(next_steps[0], &unit_type);
+                let req =
+                    self.move_hours_for_step_with_tech(next_steps[0], &unit_type, speed_bonus);
                 if let Some(div) = self.divisions.get_mut(&div_id) {
                     div.path = next_steps;
                     div.move_progress_hours = SimFixed::ZERO;
@@ -642,6 +675,18 @@ impl MilitaryState {
         economy: &mut EconomyState,
         rng: &mut SimRng,
     ) {
+        self.step_hour_with_context(clock, graph, economy, rng, None, &BTreeMap::new());
+    }
+
+    pub fn step_hour_with_context(
+        &mut self,
+        clock: &SimClock,
+        graph: &ProvinceGraph,
+        economy: &mut EconomyState,
+        rng: &mut SimRng,
+        diplomacy: Option<&crate::diplomacy::DiplomacyState>,
+        tech_mods: &BTreeMap<String, crate::tech::TechModifiers>,
+    ) {
         let Some(cfg) = self.config.clone() else {
             return;
         };
@@ -710,10 +755,15 @@ impl MilitaryState {
                 continue;
             };
 
+            let div_tech = tech_mods
+                .get(&div_snap.owner_tag)
+                .copied()
+                .unwrap_or_default();
             if div_snap.path.is_empty() {
+                let max_org = SimFixed::from_num(ut.max_org + u32::from(div_tech.org_bonus_flat));
                 if let Some(div) = self.divisions.get_mut(&div_id) {
                     if div.in_supply {
-                        div.org = (div.org + org_regen).min(SimFixed::from_num(ut.max_org));
+                        div.org = (div.org + org_regen).min(max_org);
                     }
                     if !div.is_embarked {
                         div.entrenchment = (div.entrenchment + SimFixed::from_num(1) / 10)
@@ -724,7 +774,7 @@ impl MilitaryState {
             }
 
             let next_pid = div_snap.path[0];
-            if !self.is_passable_for(&div_snap.owner_tag, next_pid) {
+            if !self.is_passable_for_with_dip(&div_snap.owner_tag, next_pid, diplomacy) {
                 self.cancel_move(&[div_id]);
                 continue;
             }
@@ -811,7 +861,11 @@ impl MilitaryState {
             let req = if div_snap.move_required_hours > SimFixed::ZERO {
                 div_snap.move_required_hours
             } else {
-                self.move_hours_for_step(next_pid, &div_snap.unit_type)
+                self.move_hours_for_step_with_tech(
+                    next_pid,
+                    &div_snap.unit_type,
+                    div_tech.speed_bonus_pct,
+                )
             };
             let new_progress = div_snap.move_progress_hours + step_progress;
 
@@ -819,7 +873,13 @@ impl MilitaryState {
                 let next_step_req = div_snap
                     .path
                     .get(1)
-                    .map(|&p| self.move_hours_for_step(p, &div_snap.unit_type))
+                    .map(|&p| {
+                        self.move_hours_for_step_with_tech(
+                            p,
+                            &div_snap.unit_type,
+                            div_tech.speed_bonus_pct,
+                        )
+                    })
                     .unwrap_or(SimFixed::ZERO);
 
                 if let Some(div) = self.divisions.get_mut(&div_id) {
@@ -851,7 +911,7 @@ impl MilitaryState {
         // 4. Resolve active battles deterministically in ascending province_id order.
         let battle_pids: Vec<u32> = self.battles.keys().copied().collect();
         for pid in battle_pids {
-            let (captured, coastal) = self.resolve_battle_hour(pid, &cfg, graph, rng);
+            let (captured, coastal) = self.resolve_battle_hour(pid, &cfg, graph, rng, tech_mods);
             if captured {
                 need_supply_recompute = true;
                 if coastal {
@@ -890,6 +950,7 @@ impl MilitaryState {
         cfg: &MilitaryConfig,
         graph: &ProvinceGraph,
         rng: &mut SimRng,
+        tech_mods: &BTreeMap<String, crate::tech::TechModifiers>,
     ) -> (bool, bool) {
         let Some(mut battle) = self.battles.remove(&pid) else {
             return (false, false);
@@ -953,7 +1014,9 @@ impl MilitaryState {
                     * SimFixed::from_num(100 - def_armor_pct)
                     + SimFixed::from_num(ut.hard_attack) * SimFixed::from_num(def_armor_pct))
                     / 100;
+                let tm = tech_mods.get(&d.owner_tag).copied().unwrap_or_default();
                 let mut power = blended * str_ratio * SimFixed::from_num(tmod.attack_pct) / 100;
+                power = power * SimFixed::from_num(100 + u32::from(tm.attack_bonus_pct)) / 100;
                 if battle.is_amphibious {
                     power = power * SimFixed::from_num(cfg.amphibious_attack_pct) / 100;
                 }
@@ -974,10 +1037,12 @@ impl MilitaryState {
                 // Defenders use their defense rating blended with anti-armor firepower pressure.
                 let armor_pressure =
                     SimFixed::from_num(100) - SimFixed::from_num(atk_armor_pct / 4);
+                let tm = tech_mods.get(&d.owner_tag).copied().unwrap_or_default();
                 let mut power = SimFixed::from_num(ut.defense)
                     * str_ratio
                     * SimFixed::from_num(tmod.defense_pct)
                     / 100;
+                power = power * SimFixed::from_num(100 + u32::from(tm.defense_bonus_pct)) / 100;
                 power = power * armor_pressure / 100;
                 let entr_mult = SimFixed::from_num(100) + d.entrenchment * 3;
                 power = power * entr_mult / 100;
@@ -1107,17 +1172,6 @@ impl MilitaryState {
         let coastal = self.province_nav.get(&pid).is_some_and(|n| n.is_coastal);
 
         for id in battle.attacker_ids {
-            let next_req = self.divisions.get(&id).and_then(|d| {
-                if d.path.first().copied() == Some(pid) {
-                    d.path.get(1).copied().map(|np| (np, d.unit_type.clone()))
-                } else {
-                    d.path.first().copied().map(|np| (np, d.unit_type.clone()))
-                }
-            });
-            let computed_req = next_req
-                .map(|(np, ut)| self.move_hours_for_step(np, &ut))
-                .unwrap_or(SimFixed::ZERO);
-
             if let Some(d) = self.divisions.get_mut(&id) {
                 d.province_id = pid;
                 d.is_embarked = false;
@@ -1127,7 +1181,8 @@ impl MilitaryState {
                 if d.path.first().copied() == Some(pid) {
                     d.path.remove(0);
                 }
-                d.move_required_hours = computed_req;
+                // Recomputed lazily on the next hour with active tech speed bonuses.
+                d.move_required_hours = SimFixed::ZERO;
             }
         }
         (true, coastal)
@@ -1138,11 +1193,21 @@ impl MilitaryState {
 pub fn hourly_military_system(
     clock: Res<SimClock>,
     graph: Res<ProvinceGraph>,
+    diplomacy: Res<crate::diplomacy::DiplomacyState>,
+    tech: Res<crate::tech::TechState>,
     mut economy: ResMut<EconomyState>,
     mut military: ResMut<MilitaryState>,
     mut rng: ResMut<SimRng>,
 ) {
-    military.step_hour(&clock, &graph, &mut economy, &mut rng);
+    let mods = tech.all_modifiers();
+    military.step_hour_with_context(
+        &clock,
+        &graph,
+        &mut economy,
+        &mut rng,
+        Some(&diplomacy),
+        &mods,
+    );
 }
 
 #[cfg(test)]

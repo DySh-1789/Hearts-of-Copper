@@ -10,8 +10,9 @@ use tracing::info;
 use voronoice::{BoundingBox, Point, VoronoiBuilder};
 
 use crate::countries_1936::{
-    CountryDef, denmark_greenland_def, is_metropolitan_gwcode, manchukuo_def, mengjiang_def,
-    resolve_gwcode_1936,
+    CountryDef, denmark_greenland_def, guangxi_def, is_metropolitan_gwcode, manchukuo_def,
+    mengjiang_def, prc_def, resolve_gwcode_1936, shanxi_def, sinkiang_def, xibei_san_ma_def,
+    yunnan_def,
 };
 use crate::projection::MillerProjection;
 use crate::raster::{fill_rings_clipped, fill_rings_even_odd};
@@ -100,61 +101,160 @@ pub fn generate_world_map(opts: &GenOptions) -> Result<WorldMapData> {
         );
     }
 
-    // Carve Manchukuo (MAN) and Mengjiang (MEN) out of CShapes China (gwcode 710).
-    // Chinese warlord cliques will be added in a later pass.
+    // Carve Manchukuo (MAN), Mengjiang (MEN), and the 1936 Chinese warlord cliques
+    // out of CShapes China (gwcode 710).
     if let Some(chi_pos) = countries.iter().position(|c| c.def.tag == "CHI") {
         let chi_id = (chi_pos + 1) as u16;
-        let man_ring: Vec<(f64, f64)> = [
-            (115.6, 40.6),
-            (119.3, 40.0),
-            (122.4, 39.2),
-            (124.8, 39.7),
-            (129.0, 42.3),
-            (131.5, 43.0),
-            (135.5, 45.0),
-            (135.5, 54.0),
-            (118.0, 54.0),
-            (114.5, 49.5),
-            (114.5, 45.5),
-            (115.6, 41.2),
-        ]
-        .into_iter()
-        .map(|(lon, lat)| proj.project(lon, lat))
-        .collect();
-        let man_id = ensure_country(&mut countries, manchukuo_def());
-        countries[(man_id - 1) as usize].capital_px = Some(proj.project(125.32, 43.82));
-        let mut man_px = 0usize;
-        fill_rings_even_odd(&[man_ring], w, h, |x, y| {
-            let idx = (y as usize) * (w as usize) + (x as usize);
-            if country_grid[idx] == chi_id {
-                country_grid[idx] = man_id;
-                man_px += 1;
-            }
-        });
+        let mut carve_chi = |def: CountryDef, cap: (f64, f64), poly: &[(f64, f64)]| -> usize {
+            let ring: Vec<(f64, f64)> = poly
+                .iter()
+                .map(|&(lon, lat)| proj.project(lon, lat))
+                .collect();
+            let cid = ensure_country(&mut countries, def);
+            countries[(cid - 1) as usize].capital_px = Some(proj.project(cap.0, cap.1));
+            let mut count = 0usize;
+            fill_rings_even_odd(&[ring], w, h, |x, y| {
+                let idx = (y as usize) * (w as usize) + (x as usize);
+                if country_grid[idx] == chi_id {
+                    country_grid[idx] = cid;
+                    count += 1;
+                }
+            });
+            count
+        };
 
-        let men_ring: Vec<(f64, f64)> = [
-            (105.6, 39.4),
-            (111.5, 39.8),
-            (115.6, 40.6),
-            (117.6, 44.5),
-            (117.2, 47.0),
-            (110.5, 45.5),
-            (105.6, 43.0),
-        ]
-        .into_iter()
-        .map(|(lon, lat)| proj.project(lon, lat))
-        .collect();
-        let men_id = ensure_country(&mut countries, mengjiang_def());
-        countries[(men_id - 1) as usize].capital_px = Some(proj.project(114.88, 40.82));
-        let mut men_px = 0usize;
-        fill_rings_even_odd(&[men_ring], w, h, |x, y| {
-            let idx = (y as usize) * (w as usize) + (x as usize);
-            if country_grid[idx] == chi_id {
-                country_grid[idx] = men_id;
-                men_px += 1;
-            }
-        });
-        info!(man_px, men_px, "carved Manchukuo (MAN) and Mengjiang (MEN)");
+        let man_px = carve_chi(
+            manchukuo_def(),
+            (125.32, 43.82), // Hsinking / Changchun
+            &[
+                (115.6, 40.6),
+                (119.3, 40.0),
+                (122.4, 39.2),
+                (124.8, 39.7),
+                (129.0, 42.3),
+                (131.5, 43.0),
+                (135.5, 45.0),
+                (135.5, 54.0),
+                (118.0, 54.0),
+                (114.5, 49.5),
+                (114.5, 45.5),
+                (115.6, 41.2),
+            ],
+        );
+        let men_px = carve_chi(
+            mengjiang_def(),
+            (114.88, 40.82), // Kalgan / Zhangjiakou
+            &[
+                (105.6, 39.4),
+                (111.5, 39.8),
+                (115.6, 40.6),
+                (117.6, 44.5),
+                (117.2, 47.0),
+                (110.5, 45.5),
+                (105.6, 43.0),
+            ],
+        );
+        let sik_px = carve_chi(
+            sinkiang_def(),
+            (87.62, 43.82), // Urumqi
+            &[
+                (72.0, 50.5),
+                (97.5, 50.5),
+                (97.5, 42.6),
+                (96.0, 41.0),
+                (94.0, 39.5),
+                (92.0, 38.0),
+                (90.0, 36.5),
+                (88.0, 34.0),
+                (72.0, 34.0),
+            ],
+        );
+        let xsm_px = carve_chi(
+            xibei_san_ma_def(),
+            (103.83, 36.06), // Lanzhou
+            &[
+                (88.0, 34.0),
+                (89.0, 32.2),
+                (95.5, 32.2),
+                (99.0, 32.6),
+                (102.6, 33.4),
+                (105.2, 34.5),
+                (106.8, 36.5),
+                (107.6, 38.8),
+                (105.6, 39.4),
+                (105.6, 45.0),
+                (97.5, 45.0),
+                (97.5, 42.6),
+                (96.0, 41.0),
+                (94.0, 39.5),
+                (92.0, 38.0),
+                (90.0, 36.5),
+            ],
+        );
+        let shx_px = carve_chi(
+            shanxi_def(),
+            (112.55, 37.87), // Taiyuan
+            &[
+                (110.2, 40.6),
+                (114.6, 40.6),
+                (114.2, 38.0),
+                (113.6, 36.0),
+                (112.8, 34.8),
+                (110.2, 34.7),
+            ],
+        );
+        let prc_px = carve_chi(
+            prc_def(),
+            (109.49, 36.59), // Yan'an
+            &[
+                (106.8, 36.5),
+                (107.6, 38.8),
+                (105.6, 39.4),
+                (105.6, 40.2),
+                (110.2, 40.2),
+                (110.2, 35.5),
+                (108.0, 35.3),
+            ],
+        );
+        let yun_px = carve_chi(
+            yunnan_def(),
+            (102.71, 25.04), // Kunming
+            &[
+                (96.5, 29.2),
+                (100.8, 28.5),
+                (103.5, 27.6),
+                (104.8, 26.2),
+                (105.8, 24.4),
+                (106.4, 22.8),
+                (105.0, 20.8),
+                (96.5, 20.8),
+            ],
+        );
+        let gxc_px = carve_chi(
+            guangxi_def(),
+            (108.37, 22.82), // Nanning
+            &[
+                (104.8, 24.2),
+                (106.8, 25.4),
+                (109.5, 26.2),
+                (112.2, 25.6),
+                (114.6, 25.2),
+                (117.2, 24.0),
+                (117.5, 17.5),
+                (104.5, 17.5),
+            ],
+        );
+        info!(
+            man_px,
+            men_px,
+            sik_px,
+            xsm_px,
+            shx_px,
+            prc_px,
+            yun_px,
+            gxc_px,
+            "carved MAN, MEN, and Chinese warlord cliques (SIK, XSM, SHX, PRC, YUN, GXC)"
+        );
     }
 
     // Gather per-country area, bounding box, and sample points for weighted Voronoi seeding.
