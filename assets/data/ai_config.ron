@@ -15,5 +15,7 @@
         Armor: 82,
         Industry: 95,
         Doctrine: 86,
+        Air: 76,
+        Naval: 68,
     },
 )

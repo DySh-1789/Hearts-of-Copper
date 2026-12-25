@@ -1120,6 +1120,111 @@ fn draw_military_map_overlay(
             egui::Color32::from_rgb(255, 244, 216),
         );
     }
+
+    // 4. Capital city star markers.
+    for (tag, &cap_pid) in &mil.capitals {
+        let Some(pos) = to_screen(cap_pid) else {
+            continue;
+        };
+        if !screen_rect.contains(pos) {
+            continue;
+        }
+        let is_player = tag == &ui_state.player_tag;
+        let star_col = if is_player {
+            palette::GOLD_SELECT
+        } else {
+            palette::CREAM_TEXT
+        };
+        painter.circle_stroke(
+            pos,
+            if is_player { 6.0 } else { 4.2 },
+            egui::Stroke::new(1.2, palette::SEPIA_INK),
+        );
+        painter.text(
+            pos,
+            egui::Align2::CENTER_CENTER,
+            "*",
+            egui::FontId::proportional(if is_player { 14.0 } else { 10.5 }),
+            star_col,
+        );
+    }
+
+    // 5. Air wing badges (grouped by active target province).
+    let mut air_counts: BTreeMap<u32, (usize, bool)> = BTreeMap::new();
+    for w in sim.0.air().wings.values() {
+        let entry = air_counts.entry(w.target_province).or_insert((0, false));
+        entry.0 += 1;
+        if w.owner_tag == ui_state.player_tag {
+            entry.1 = true;
+        }
+    }
+    for (pid, (cnt, is_mine)) in air_counts {
+        let Some(center) = to_screen(pid) else {
+            continue;
+        };
+        if !screen_rect.contains(center) {
+            continue;
+        }
+        let pos = center + egui::vec2(18.0, -18.0);
+        let r = egui::Rect::from_center_size(pos, egui::vec2(26.0, 12.0));
+        let fill = if is_mine {
+            palette::COPPER_MID
+        } else {
+            egui::Color32::from_rgb(76, 62, 52)
+        };
+        painter.rect_filled(r, 2.0, fill);
+        painter.rect_stroke(
+            r,
+            2.0,
+            egui::Stroke::new(0.8, palette::CREAM_TEXT),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            pos,
+            egui::Align2::CENTER_CENTER,
+            format!("A{cnt}"),
+            egui::FontId::monospace(8.0),
+            palette::CREAM_TEXT,
+        );
+    }
+
+    // 6. Naval fleet badges (grouped by sea zone).
+    let mut sea_counts: BTreeMap<u32, (usize, bool)> = BTreeMap::new();
+    for s in sim.0.naval().ships.values() {
+        let entry = sea_counts.entry(s.sea_zone).or_insert((0, false));
+        entry.0 += 1;
+        if s.owner_tag == ui_state.player_tag {
+            entry.1 = true;
+        }
+    }
+    for (zone, (cnt, is_mine)) in sea_counts {
+        let Some(center) = to_screen(zone) else {
+            continue;
+        };
+        if !screen_rect.contains(center) {
+            continue;
+        }
+        let r = egui::Rect::from_center_size(center, egui::vec2(28.0, 13.0));
+        let fill = if is_mine {
+            egui::Color32::from_rgb(44, 108, 148)
+        } else {
+            egui::Color32::from_rgb(38, 62, 86)
+        };
+        painter.rect_filled(r, 3.0, fill);
+        painter.rect_stroke(
+            r,
+            3.0,
+            egui::Stroke::new(0.9, egui::Color32::from_rgb(184, 224, 242)),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            format!("N{cnt}"),
+            egui::FontId::monospace(8.2),
+            egui::Color32::from_rgb(232, 246, 255),
+        );
+    }
 }
 
 fn draw_dashed_line(

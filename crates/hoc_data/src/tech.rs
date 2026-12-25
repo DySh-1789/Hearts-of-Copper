@@ -11,14 +11,18 @@ pub enum TechBranch {
     Armor,
     Industry,
     Doctrine,
+    Air,
+    Naval,
 }
 
 impl TechBranch {
-    pub const ALL: [TechBranch; 4] = [
+    pub const ALL: [TechBranch; 6] = [
         TechBranch::Infantry,
         TechBranch::Armor,
         TechBranch::Industry,
         TechBranch::Doctrine,
+        TechBranch::Air,
+        TechBranch::Naval,
     ];
 
     pub fn loc_key(self) -> &'static str {
@@ -27,6 +31,8 @@ impl TechBranch {
             TechBranch::Armor => "tech-branch-armor",
             TechBranch::Industry => "tech-branch-industry",
             TechBranch::Doctrine => "tech-branch-doctrine",
+            TechBranch::Air => "tech-branch-air",
+            TechBranch::Naval => "tech-branch-naval",
         }
     }
 }

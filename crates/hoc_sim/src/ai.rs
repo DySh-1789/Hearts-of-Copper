@@ -453,7 +453,9 @@ impl AiState {
                 match node.branch {
                     hoc_data::tech::TechBranch::Infantry
                     | hoc_data::tech::TechBranch::Armor
-                    | hoc_data::tech::TechBranch::Doctrine => score += 20,
+                    | hoc_data::tech::TechBranch::Doctrine
+                    | hoc_data::tech::TechBranch::Air => score += 20,
+                    hoc_data::tech::TechBranch::Naval => score += 12,
                     hoc_data::tech::TechBranch::Industry => {}
                 }
             } else if node.branch == hoc_data::tech::TechBranch::Industry {
